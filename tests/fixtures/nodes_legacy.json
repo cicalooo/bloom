@@ -1,0 +1,521 @@
+{
+ "UNETLoader": {
+  "inputs": {
+   "unet_name": {
+    "type": "COMBO",
+    "required": true
+   },
+   "weight_dtype": {
+    "type": "COMBO",
+    "required": true,
+    "options": [
+     "default",
+     "fp8_e4m3fn",
+     "fp8_e4m3fn_fast",
+     "fp8_e5m2"
+    ]
+   }
+  },
+  "outputs": [
+   "MODEL"
+  ]
+ },
+ "CLIPLoader": {
+  "inputs": {
+   "clip_name": {
+    "type": "COMBO",
+    "required": true
+   },
+   "type": {
+    "type": "COMBO",
+    "required": true,
+    "options": [
+     "stable_diffusion",
+     "stable_cascade",
+     "sd3",
+     "stable_audio",
+     "mochi",
+     "ltxv",
+     "pixart",
+     "cosmos",
+     "lumina2",
+     "wan",
+     "hidream",
+     "chroma",
+     "ace",
+     "omnigen2",
+     "qwen_image",
+     "hunyuan_image",
+     "flux2",
+     "ovis",
+     "longcat_image",
+     "cogvideox",
+     "lens",
+     "pixeldit",
+     "ideogram4",
+     "boogu",
+     "krea2",
+     "joyimage",
+     "mage",
+     "minimax",
+     "yue2",
+     "flux3",
+     "moss_image",
+     "fibo2",
+     "pan2"
+    ]
+   },
+   "device": {
+    "type": "COMBO",
+    "required": false,
+    "options": [
+     "default",
+     "cpu"
+    ]
+   }
+  },
+  "outputs": [
+   "CLIP"
+  ]
+ },
+ "VAELoader": {
+  "inputs": {
+   "vae_name": {
+    "type": "COMBO",
+    "required": true
+   }
+  },
+  "outputs": [
+   "VAE"
+  ]
+ },
+ "LoraLoaderModelOnly": {
+  "inputs": {
+   "model": {
+    "type": "MODEL",
+    "required": true
+   },
+   "lora_name": {
+    "type": "COMBO",
+    "required": true
+   },
+   "strength_model": {
+    "type": "FLOAT",
+    "required": true,
+    "min": -100.0,
+    "max": 100.0
+   }
+  },
+  "outputs": [
+   "MODEL"
+  ]
+ },
+ "CLIPTextEncode": {
+  "inputs": {
+   "text": {
+    "type": "STRING",
+    "required": true
+   },
+   "clip": {
+    "type": "CLIP",
+    "required": true
+   }
+  },
+  "outputs": [
+   "CONDITIONING"
+  ]
+ },
+ "ConditioningZeroOut": {
+  "inputs": {
+   "conditioning": {
+    "type": "CONDITIONING",
+    "required": true
+   }
+  },
+  "outputs": [
+   "CONDITIONING"
+  ]
+ },
+ "EmptySD3LatentImage": {
+  "inputs": {
+   "width": {
+    "type": "INT",
+    "required": true,
+    "min": 16,
+    "max": 16384
+   },
+   "height": {
+    "type": "INT",
+    "required": true,
+    "min": 16,
+    "max": 16384
+   },
+   "batch_size": {
+    "type": "INT",
+    "required": true,
+    "min": 1,
+    "max": 4096
+   }
+  },
+  "outputs": [
+   "LATENT"
+  ]
+ },
+ "EmptyFlux2LatentImage": {
+  "inputs": {
+   "width": {
+    "type": "INT",
+    "required": true,
+    "min": 16,
+    "max": 16384
+   },
+   "height": {
+    "type": "INT",
+    "required": true,
+    "min": 16,
+    "max": 16384
+   },
+   "batch_size": {
+    "type": "INT",
+    "required": true,
+    "min": 1,
+    "max": 4096
+   }
+  },
+  "outputs": [
+   "LATENT"
+  ]
+ },
+ "KSampler": {
+  "inputs": {
+   "model": {
+    "type": "MODEL",
+    "required": true
+   },
+   "seed": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 18446744073709551615
+   },
+   "steps": {
+    "type": "INT",
+    "required": true,
+    "min": 1,
+    "max": 10000
+   },
+   "cfg": {
+    "type": "FLOAT",
+    "required": true,
+    "min": 0.0,
+    "max": 100.0
+   },
+   "sampler_name": {
+    "type": "COMBO",
+    "required": true,
+    "options": [
+     "euler",
+     "euler_cfg_pp",
+     "euler_ancestral",
+     "euler_ancestral_cfg_pp",
+     "heun",
+     "heunpp2",
+     "exp_heun_2_x0",
+     "exp_heun_2_x0_sde",
+     "dpm_2",
+     "dpm_2_ancestral",
+     "lms",
+     "ab3",
+     "dpm_fast",
+     "dpm_adaptive",
+     "dpmpp_2s_ancestral",
+     "dpmpp_2s_ancestral_cfg_pp",
+     "dpmpp_sde",
+     "dpmpp_sde_gpu",
+     "dpmpp_2m",
+     "dpmpp_2m_cfg_pp",
+     "dpmpp_2m_sde",
+     "dpmpp_2m_sde_gpu",
+     "dpmpp_2m_sde_heun",
+     "dpmpp_2m_sde_heun_gpu",
+     "dpmpp_3m_sde",
+     "dpmpp_3m_sde_gpu",
+     "ddpm",
+     "lcm",
+     "ipndm",
+     "ipndm_v",
+     "deis",
+     "cfgpp_ud10_ab",
+     "res_multistep",
+     "res_multistep_cfg_pp",
+     "res_multistep_ancestral",
+     "res_multistep_ancestral_cfg_pp",
+     "gradient_estimation",
+     "gradient_estimation_cfg_pp",
+     "er_sde",
+     "seeds_2",
+     "seeds_3",
+     "sa_solver",
+     "sa_solver_pece",
+     "ddim",
+     "uni_pc",
+     "uni_pc_bh2"
+    ]
+   },
+   "scheduler": {
+    "type": "COMBO",
+    "required": true,
+    "options": [
+     "simple",
+     "sgm_uniform",
+     "karras",
+     "exponential",
+     "ddim_uniform",
+     "beta",
+     "normal",
+     "linear_quadratic",
+     "kl_optimal"
+    ]
+   },
+   "positive": {
+    "type": "CONDITIONING",
+    "required": true
+   },
+   "negative": {
+    "type": "CONDITIONING",
+    "required": true
+   },
+   "latent_image": {
+    "type": "LATENT",
+    "required": true
+   },
+   "denoise": {
+    "type": "FLOAT",
+    "required": true,
+    "min": 0.0,
+    "max": 1.0
+   }
+  },
+  "outputs": [
+   "LATENT"
+  ]
+ },
+ "VAEDecode": {
+  "inputs": {
+   "samples": {
+    "type": "LATENT",
+    "required": true
+   },
+   "vae": {
+    "type": "VAE",
+    "required": true
+   }
+  },
+  "outputs": [
+   "IMAGE"
+  ]
+ },
+ "VAEEncode": {
+  "inputs": {
+   "pixels": {
+    "type": "IMAGE",
+    "required": true
+   },
+   "vae": {
+    "type": "VAE",
+    "required": true
+   }
+  },
+  "outputs": [
+   "LATENT"
+  ]
+ },
+ "LoadImage": {
+  "inputs": {
+   "image": {
+    "type": "COMBO",
+    "required": true
+   }
+  },
+  "outputs": [
+   "IMAGE",
+   "MASK"
+  ]
+ },
+ "ImageScale": {
+  "inputs": {
+   "image": {
+    "type": "IMAGE",
+    "required": true
+   },
+   "upscale_method": {
+    "type": "COMBO",
+    "required": true,
+    "options": [
+     "nearest-exact",
+     "bilinear",
+     "area",
+     "bicubic",
+     "lanczos"
+    ]
+   },
+   "width": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   },
+   "height": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   },
+   "crop": {
+    "type": "COMBO",
+    "required": true,
+    "options": [
+     "disabled",
+     "center"
+    ]
+   }
+  },
+  "outputs": [
+   "IMAGE"
+  ]
+ },
+ "PreviewImage": {
+  "inputs": {
+   "images": {
+    "type": "IMAGE",
+    "required": true
+   }
+  },
+  "outputs": [
+   "IMAGE"
+  ]
+ },
+ "SkipLayerGuidanceDiTSimple": {
+  "inputs": {
+   "model": {
+    "type": "MODEL",
+    "required": true
+   },
+   "double_layers": {
+    "type": "STRING",
+    "required": true
+   },
+   "single_layers": {
+    "type": "STRING",
+    "required": true
+   },
+   "start_percent": {
+    "type": "FLOAT",
+    "required": true,
+    "min": 0.0,
+    "max": 1.0
+   },
+   "end_percent": {
+    "type": "FLOAT",
+    "required": true,
+    "min": 0.0,
+    "max": 1.0
+   }
+  },
+  "outputs": [
+   "MODEL"
+  ]
+ },
+ "Krea2EditModelPatch": {
+  "inputs": {
+   "model": {
+    "type": "MODEL",
+    "required": true
+   },
+   "source_latent": {
+    "type": "LATENT",
+    "required": true
+   },
+   "source_latent_b": {
+    "type": "LATENT",
+    "required": false
+   },
+   "ref_boost": {
+    "type": "FLOAT",
+    "required": false,
+    "min": 0.0,
+    "max": 1000.0
+   },
+   "ref_boost_a": {
+    "type": "FLOAT",
+    "required": false,
+    "min": 0.0,
+    "max": 1000.0
+   },
+   "fit_mode": {
+    "type": "COMBO",
+    "required": false,
+    "options": [
+     "fit",
+     "crop (legacy)"
+    ]
+   },
+   "ref_boost_mask": {
+    "type": "MASK",
+    "required": false
+   },
+   "vae": {
+    "type": "VAE",
+    "required": false
+   },
+   "source_image": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "source_image_b": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "target_latent": {
+    "type": "LATENT",
+    "required": false
+   }
+  },
+  "outputs": [
+   "MODEL"
+  ]
+ },
+ "Krea2EditGroundedEncode": {
+  "inputs": {
+   "clip": {
+    "type": "CLIP",
+    "required": true
+   },
+   "prompt": {
+    "type": "STRING",
+    "required": true
+   },
+   "image": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "image_b": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "grounding_px": {
+    "type": "INT",
+    "required": false,
+    "min": 0,
+    "max": 4096
+   },
+   "system_prompt": {
+    "type": "STRING",
+    "required": false
+   }
+  },
+  "outputs": [
+   "CONDITIONING"
+  ]
+ }
+}

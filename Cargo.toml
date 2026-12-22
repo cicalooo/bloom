@@ -1,0 +1,28 @@
+[package]
+name = "bloom"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Krea 2 and MOSS image workstation on a hidden ComfyUI"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2.5"
+crc32fast = "1.4"
+futures-util = "0.3"
+gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
+libc = "0.2"
+nvml-wrapper = "0.13"
+pango = { version = "0.22", features = ["v1_56"] }
+reqwest = { version = "0.13", features = ["json", "stream", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1.55", features = ["rt-multi-thread", "process", "fs", "time", "sync", "macros", "io-util"] }
+tokio-tungstenite = "0.30"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"

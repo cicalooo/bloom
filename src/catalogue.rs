@@ -1,0 +1,167 @@
+//! The downloads bloom offers by name. Anything else can be added from its Hugging Face address.
+use crate::library::{Folder, Library};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub repo: String,
+    pub path: String,
+    pub folder: Folder,
+    pub bytes: u64,
+}
+
+impl File {
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
+pub struct Item {
+    pub title: &'static str,
+    pub about: &'static str,
+    files: &'static [(&'static str, &'static str, Folder, u64)],
+}
+
+impl Item {
+    pub fn files(&self) -> Vec<File> {
+        self.files
+            .iter()
+            .map(|&(repo, path, folder, mb)| File { repo: repo.into(), path: path.into(), folder, bytes: mb * 1_000_000 })
+            .collect()
+    }
+
+    pub fn missing(&self, lib: &Library) -> Vec<File> {
+        self.files().into_iter().filter(|f| lib.find(f.folder, f.name()).is_none()).collect()
+    }
+}
+
+pub struct Group {
+    pub title: &'static str,
+    pub items: &'static [Item],
+}
+
+const KREA: &str = "Comfy-Org/Krea-2";
+const MOSS: &str = "Comfy-Org/MOSS-Image";
+const EDIT: &str = "conradlocke/krea2-identity-edit";
+const KROMOSS: &str = "lodestones/Kromoss";
+
+type Row = (&'static str, &'static str, Folder, u64);
+const KREA_TEXT: Row = (KREA, "text_encoders/qwen3vl_4b_int8_convrot.safetensors", Folder::TextEncoders, 4860);
+const KREA_VAE: Row = (KREA, "vae/qwen_image_vae.safetensors", Folder::Vae, 254);
+const MOSS_TEXT: Row = (MOSS, "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors", Folder::TextEncoders, 7340);
+const MOSS_VAE: Row = (MOSS, "vae/flux2-vae_small.safetensors", Folder::Vae, 250);
+
+macro_rules! style {
+    ($title:literal, $file:literal) => {
+        Item { title: $title, about: "Style LoRA by Krea", files: &[(KREA, concat!("loras/", $file, ".safetensors"), Folder::Loras, 470)] }
+    };
+}
+
+pub static GROUPS: &[Group] = &[
+    Group {
+        title: "Krea 2",
+        items: &[
+            Item {
+                title: "Krea 2 Turbo",
+                about: "Images in 8 steps, and the base for every edit",
+                files: &[(KREA, "diffusion_models/krea2_turbo_int8_convrot.safetensors", Folder::Models, 13490), KREA_TEXT, KREA_VAE],
+            },
+            Item {
+                title: "4-step adapter",
+                about: "Halves Turbo's steps and stays close to its look",
+                files: &[("lvladikov/Krea2-Turbo-Distill-4step-LoRA", "krea2_turbo_4step_rank_64_lora_comfyui.safetensors", Folder::Loras, 440)],
+            },
+            Item {
+                title: "2-step adapter",
+                about: "Rough drafts, almost instantly",
+                files: &[("lvladikov/Krea2-Turbo-Distill-2step-LoRA", "krea2_turbo_2step_rank_64_lora_comfyui.safetensors", Folder::Loras, 440)],
+            },
+            Item {
+                title: "Krea 2 Raw",
+                about: "Slow, full-quality images, and edits that remove things",
+                files: &[(KREA, "diffusion_models/krea2_raw_int8_convrot.safetensors", Folder::Models, 13490), KREA_TEXT, KREA_VAE],
+            },
+        ],
+    },
+    Group {
+        title: "MOSS",
+        items: &[
+            Item {
+                title: "Kromoss",
+                about: "Images in 8 steps, trained to follow box layouts",
+                files: &[
+                    (KROMOSS, "diffusion_models/kromoss_int8_convrot_OPD-priming.safetensors", Folder::Models, 5410),
+                    (KROMOSS, "experimental/opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors", Folder::Loras, 1190),
+                    MOSS_TEXT,
+                    MOSS_VAE,
+                ],
+            },
+            Item {
+                title: "MOSS Image SFT",
+                about: "The official model, for 25 and 50 steps",
+                files: &[(MOSS, "diffusion_models/moss_image_sft_int8_convrot.safetensors", Folder::Models, 5410), MOSS_TEXT, MOSS_VAE],
+            },
+            Item {
+                title: "4-step adapter for SFT",
+                about: "Runs MOSS Image SFT in 4 steps",
+                files: &[("lvladikov/MOSS-SFT-Distill-4step-LoRA", "moss_sft_4step_rank_64_lora_comfyui.safetensors", Folder::Loras, 590)],
+            },
+        ],
+    },
+    Group {
+        title: "Edit adapters for Krea 2",
+        items: &[
+            Item {
+                title: "Identity 1.2",
+                about: "The default editor, runs on its own legacy worker",
+                files: &[(EDIT, "krea2_identity_edit_v1_2.safetensors", Folder::Loras, 1830)],
+            },
+            Item {
+                title: "Identity 2",
+                about: "Puts a person into a new scene, pose or outfit",
+                files: &[(EDIT, "krea2_identity_edit_v2.safetensors", Folder::Loras, 1830)],
+            },
+            Item {
+                title: "General 2",
+                about: "Remove, recolour, relight, restyle, change text",
+                files: &[(EDIT, "krea2_general_edit_v2.safetensors", Folder::Loras, 1830)],
+            },
+        ],
+    },
+    Group {
+        title: "Styles for Krea 2",
+        items: &[
+            style!("Dark brush", "krea2_darkbrush"),
+            style!("Dot matrix", "krea2_dotmatrix"),
+            style!("Kids' drawing", "krea2_kidsdrawing"),
+            style!("Neon drip", "krea2_neondrip"),
+            style!("Rainy window", "krea2_rainywindow"),
+            style!("Retro anime", "krea2_retroanime"),
+            style!("Soft watercolour", "krea2_softwatercolor"),
+            style!("Sunset blur", "krea2_sunsetblur"),
+            style!("Vintage tarot", "krea2_vintagetarot"),
+        ],
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recipe::{EditLora, Mode, Recipe, speeds};
+
+    #[test]
+    fn every_recipe_can_be_downloaded() {
+        let names: Vec<String> = GROUPS.iter().flat_map(|g| g.items).flat_map(|i| i.files()).map(|f| f.name().to_owned()).collect();
+        for mode in Mode::ALL {
+            for s in speeds(mode) {
+                for lora in EditLora::ALL {
+                    let mut r = Recipe::new(mode);
+                    r.set_speed(s);
+                    r.edit.lora = lora;
+                    for need in Library::default().resolve(&r).unwrap_err() {
+                        assert!(names.contains(&need), "{need} is not in the catalogue");
+                    }
+                }
+            }
+        }
+    }
+}
