@@ -1,0 +1,20 @@
+#!/bin/sh
+# Runs the window test on a headless compositor, so nothing appears on the desktop.
+set -e
+cd "$(dirname "$0")/.."
+bin=$(cargo test --lib --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
+tmp=$(mktemp -d)
+log=$tmp/log
+trap 'rm -rf "$tmp"' EXIT
+# A bus that starts no services, or each run would leave a portal and a wallet daemon behind.
+cat >"$tmp/bus.conf" <<'XML'
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>
+XML
+env -u DISPLAY timeout 90 dbus-run-session --config-file="$tmp/bus.conf" -- kwin_wayland --virtual --no-lockscreen --width 1600 --height 1000 --socket "bloom-test-$$" \
+  --exit-with-session "$bin the_whole_window --ignored --nocapture" >"$log" 2>&1 || true
+grep -vE '^(kwin|qt|kf)\.|^$' "$log" | tail -40
+grep -q 'test result: ok. 1 passed' "$log"

@@ -1,0 +1,241 @@
+//! The real window on a real compositor, checked by structure rather than by eye.
+//! Run with: scripts/ui-test
+use super::*;
+use crate::layout::{Item, Rect};
+
+fn settle(ms: u64) {
+    let until = std::time::Instant::now() + Duration::from_millis(ms);
+    while std::time::Instant::now() < until {
+        while glib::MainContext::default().iteration(false) {}
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn wait_for(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if f() {
+            return;
+        }
+        settle(10);
+    }
+    panic!("never happened: {what}");
+}
+
+/// Every mapped widget as a line of text, and complaints about any that are squashed or cut off.
+fn inspect(w: &gtk::Widget, root: &gtk::Widget, depth: usize, dump: &mut String, wrong: &mut Vec<String>) {
+    if !w.is_mapped() {
+        return;
+    }
+    let b = w.compute_bounds(root).unwrap();
+    let text = match (w.downcast_ref::<gtk::Label>(), w.downcast_ref::<gtk::Button>().and_then(|b| b.label())) {
+        (Some(l), _) => l.label().to_string(),
+        (_, Some(l)) => l.to_string(),
+        _ => String::new(),
+    };
+    let kind = w.type_().name().trim_start_matches("Gtk");
+    if !text.is_empty() || w.is_focusable() || depth < 5 {
+        dump.push_str(&format!("{:depth$}{kind} {:.0},{:.0} {:.0}×{:.0} {text}\n", "", b.x(), b.y(), b.width(), b.height()));
+    }
+    let (min, ..) = w.measure(gtk::Orientation::Horizontal, -1);
+    let margins = w.margin_start() + w.margin_end();
+    // The insides of sliders and expanders are placed with CSS margins, which bounds leave out.
+    let inner = ["Gizmo", "BuiltinIcon"].contains(&kind) || w.parent().is_some_and(|p| p.is::<gtk::Scale>());
+    if !inner && (b.width().ceil() as i32) + 1 < min - margins {
+        wrong.push(format!("{kind} \"{text}\" is {} wide but needs {}", b.width(), min - margins));
+    }
+    if let Some(l) = w.downcast_ref::<gtk::Label>()
+        && l.is_ellipsized()
+        && l.layout().is_ellipsized()
+    {
+        wrong.push(format!("\"{text}\" is cut short"));
+    }
+    if b.x() + b.width() > root.width() as f32 + 1.0 {
+        wrong.push(format!("{kind} \"{text}\" runs past the right edge"));
+    }
+    let mut c = w.first_child();
+    while let Some(child) = c {
+        inspect(&child, root, depth + 1, dump, wrong);
+        c = child.next_sibling();
+    }
+}
+
+trait Cut {
+    fn is_ellipsized(&self) -> bool;
+}
+impl Cut for gtk::Label {
+    /// Labels that are meant to shorten, such as file names, are fine.
+    fn is_ellipsized(&self) -> bool {
+        self.ellipsize() == gtk::pango::EllipsizeMode::None
+    }
+}
+
+fn safetensors(path: &Path, key: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let json = format!("{{\"{key}\":null}}");
+    std::fs::write(path, [&(json.len() as u64).to_le_bytes()[..], json.as_bytes()].concat()).unwrap();
+}
+
+fn picture(path: &Path, w: i32, h: i32) {
+    let p = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, w, h).unwrap();
+    p.fill(0x88aa66ff);
+    p.savev(path, "png", &[]).unwrap();
+}
+
+#[test]
+#[ignore = "needs a display, run scripts/ui-test"]
+fn the_whole_window() {
+    let home = std::env::temp_dir().join(format!("bloom-ui-{}", std::process::id()));
+    std::fs::create_dir_all(home.join("install")).unwrap();
+    // SAFETY: nothing else is running in this process yet.
+    unsafe {
+        std::env::set_var("BLOOM_HOME", home.join("install"));
+        for k in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
+            std::env::set_var(k, home.join(k));
+        }
+    }
+    gtk::init().unwrap();
+    let css: Rc<RefCell<Vec<String>>> = Rc::default();
+    load_look(glib::clone!(#[strong] css, move |e| css.borrow_mut().push(e)));
+    assert!(css.borrow().is_empty(), "{:?}", css.borrow());
+
+    let gtk_app = gtk::Application::builder().application_id("io.github.cicalooo.bloom.test").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    gtk_app.register(gio::Cancellable::NONE).unwrap();
+    let app = App::new(&gtk_app, Settings { outputs: home.join("out"), ..Settings::default() });
+    app.window.present();
+    settle(400);
+    let font = app.window.pango_context().load_font(&gtk::pango::FontDescription::from_string("Alegreya Sans 12")).unwrap();
+    assert_eq!(font.describe().family().as_deref(), Some("Alegreya Sans"));
+
+    // The main button walks through setup, then downloads, then a prompt, then Generate.
+    assert_eq!(app.next(), Next::SetUp);
+    std::fs::create_dir_all(home.join("install/venv/bin")).unwrap();
+    std::fs::write(home.join("install/venv/bin/python"), "").unwrap();
+    std::fs::write(home.join("install/.setup"), "v0.49.0 v1.2.5 v2.0.0").unwrap();
+    assert!(matches!(app.next(), Next::Download(f) if f.len() == 3));
+    app.on_event(Event::Download { file: "krea2_turbo_int8_convrot.safetensors".into(), state: Download::Progress(5, 10) });
+    assert!(matches!(app.next(), Next::Downloading(5, _)));
+    app.on_event(Event::Download { file: "krea2_turbo_int8_convrot.safetensors".into(), state: Download::Failed("No network".into()) });
+    assert_eq!(app.bench.status.label(), "No network");
+    let models = home.join("install/models");
+    for mode in Mode::ALL {
+        for s in speeds(mode) {
+            safetensors(&models.join("diffusion_models").join(s.model), if mode == Mode::Moss { "shared_block_modulation.weight" } else { "txtfusion.projector.weight" });
+            if let Some(l) = s.lora {
+                safetensors(&models.join("loras").join(l), "x.lora_A");
+            }
+        }
+        safetensors(&models.join("text_encoders").join(mode.text_encoder()), "model.layers.0");
+        safetensors(&models.join("vae").join(mode.vae()), "decoder.");
+    }
+    app.rescan();
+    wait_for("the library is read", || matches!(app.next(), Next::Blocked(_)));
+    app.bench.buffers[0].set_text("tulips in rain");
+    assert_eq!((app.next(), app.draft().prompt.as_str()), (Next::Generate, "tulips in rain"));
+
+    // A dropped LoRA is filed, listed and usable.
+    let lora = home.join("my_style.safetensors");
+    safetensors(&lora, "diffusion_model.blocks.0.attn.gate.lora_down.weight");
+    app.take(Some(Dropped::Files(vec![lora])), Use::Auto);
+    wait_for("the LoRA is in the library", || app.lib.borrow().style_loras().count() == 1);
+    let list = gtk::ListBox::new();
+    app.fill_lora_menu(&list);
+    assert_eq!(list.row_at_index(0).unwrap().widget_name(), "my_style.safetensors");
+    app.set_draft(|r| r.loras.push(LoraUse { name: "my_style.safetensors".into(), strength: 0.8, on: true }));
+    assert_eq!(app.next(), Next::Generate);
+
+    // Drops land where each bench wants them. Big photos shrink; two at once fill both slots.
+    let (big, small) = (home.join("big.png"), home.join("small.png"));
+    picture(&big, 4000, 3000);
+    picture(&small, 800, 600);
+    app.take(Some(Dropped::Files(vec![small.clone()])), Use::Auto);
+    wait_for("a start image", || app.draft().sources.len() == 1);
+    app.open_mode(Mode::Edit);
+    assert_eq!(app.draft().edit.lora, EditLora::Identity12);
+    app.take(Some(Dropped::Files(vec![big.clone(), small.clone()])), Use::Auto);
+    wait_for("both edit images", || app.draft().sources.len() == 2);
+    let r = app.draft();
+    assert!(r.sources[0].width * r.sources[0].height <= 2 * 1024 * 1024 && r.sources[0].path.starts_with(home.join("install/inputs")));
+    assert_eq!((r.width, r.height), size_like(&r.sources[0]));
+    assert!(matches!(app.next(), Next::Download(f) if f[0].name() == "krea2_identity_edit_v1_2.safetensors"));
+    app.bench.adapters[1].emit_clicked();
+    assert_eq!((app.draft().edit.lora, app.draft().edit.ref_boost), (EditLora::Identity2, 2.0));
+    app.take(None, Use::Auto);
+    assert!(app.toast_text.label().contains("Save that image first"));
+
+    // What Dolphin and a browser put on offer, and what bloom cannot use.
+    let offer = |mime: &str| drop::wanted(gdk::ContentFormats::new(&[mime]));
+    assert_eq!(offer("text/uri-list"), Some(gdk::FileList::static_type()));
+    assert_eq!(offer("image/png"), Some(gdk::Texture::static_type()));
+    assert_eq!(offer("text/plain"), None);
+
+    // A pasted picture works like a dropped one, and own drags leave as files.
+    app.open_mode(Mode::Krea);
+    app.set_draft(|r| r.sources.clear());
+    app.window.clipboard().set_texture(&gdk::Texture::from_filename(&small).unwrap());
+    assert_eq!(app.paste(), glib::Propagation::Stop);
+    wait_for("the pasted image", || app.draft().sources.len() == 1);
+    app.window.clipboard().set_text("words");
+    assert_eq!(app.paste(), glib::Propagation::Proceed);
+    let drag = strip::drag_out(move || Some(small.clone()));
+    let offered = drag.emit_by_name::<Option<gdk::ContentProvider>>("prepare", &[&0.0f64, &0.0f64]).unwrap().formats().union_serialize_mime_types();
+    assert!(offered.contain_mime_type("text/uri-list"));
+
+    // Boxes: trace, JSON both ways, hidden boxes kept, canvas and list in step.
+    app.take(Some(Dropped::Files(vec![big])), Use::Trace);
+    wait_for("the box canvas", || app.booth.visible_child_name().as_deref() == Some("boxes") && app.canvas.backdrop.paintable().is_some());
+    assert_eq!(app.mode(), Mode::Moss);
+    let hidden = Item { hidden: true, caption: "kept".into(), rect: Rect { x0: 0, y0: 0, x1: 64, y1: 64 }, ..Item::default() };
+    app.canvas.change(canvas::Change::List, |l| l.items.push(hidden));
+    app.read_layout(r#"{"width":1280,"height":720,"summary":{"caption":"a poster"},"items":[{"label":"text","caption":"white","text":"HI","bbox":[-100,-200,100,200]}],"bbox_format":"yxyx","bbox_coord_space":"abs_centralized"}"#).unwrap();
+    let r = app.draft();
+    assert_eq!((r.width, r.height, r.prompt.as_str(), r.layout.items.len()), (1280, 720, "a poster", 2));
+    assert_eq!(r.layout.items[0].rect, Rect { x0: 440, y0: 260, x1: 840, y1: 460 });
+    assert!(app.bench.boxes.row_at_index(1).is_some() && app.bench.boxes.row_at_index(2).is_none());
+    assert!(r.model_prompt().contains("\"text\":\"HI\"") && !r.model_prompt().contains("kept"));
+    app.bench.flip.emit_clicked();
+    let r = app.draft();
+    assert_eq!((r.width, r.height, app.canvas.layout()), (720, 1280, r.layout));
+
+    // A job, from start to finished image, then reuse; then one that fails.
+    app.bench.draw_boxes.set_active(false);
+    let made = home.join("out/2026-12-22/20-00-00-7.png");
+    let raw = home.join("raw.png");
+    picture(&raw, 512, 512);
+    let recipe = Recipe { prompt: "from the file".into(), seed: 7, ..Recipe::new(Mode::Krea) };
+    std::fs::create_dir_all(made.parent().unwrap()).unwrap();
+    std::fs::write(&made, png_meta::embed(&std::fs::read(&raw).unwrap(), &recipe).unwrap()).unwrap();
+    app.on_event(Event::Started { id: 1, recipe: Box::new(recipe.clone()), waiting: 0 });
+    app.on_event(Event::Step { id: 1, step: 3 });
+    assert_eq!(app.bench.status.label(), "Step 3 of 8");
+    app.on_event(Event::Preview { id: 1, image: std::fs::read(&raw).unwrap() });
+    assert!(app.viewer.image().is_some() && app.bench.stop.is_visible());
+    app.on_event(Event::Done { id: 1, path: made.clone() });
+    app.on_event(Event::Idle);
+    wait_for("the finished image", || app.shown_path().as_deref() == Some(made.as_path()));
+    assert!(!app.bench.stop.is_visible() && app.strip.selected().as_deref() == Some(made.as_path()));
+    WidgetExt::activate_action(&app.window, "win.reuse", None).unwrap();
+    assert_eq!((app.mode(), app.draft().prompt.as_str(), app.bench.seed.text().as_str()), (Mode::Krea, "from the file", "7"));
+    assert!(app.bench.keep_seed.is_active());
+    app.on_event(Event::Started { id: 2, recipe: Box::new(recipe), waiting: 0 });
+    app.on_event(Event::Failed { id: 2, problem: Problem { title: "The GPU ran out of memory".into(), detail: "Pick a smaller size\n\ntrace".into() } });
+    app.on_event(Event::Idle);
+    assert!(app.trouble.root.reveals_child() && app.trouble.again.is_visible());
+
+    // Every page, at the default size and at a small laptop's.
+    let mut dump = String::new();
+    let mut wrong = vec![];
+    for (w, h) in [(1400, 900), (1100, 700)] {
+        app.window.set_default_size(w, h);
+        for page in 0..4 {
+            if page < 3 { app.open_mode(Mode::ALL[page]) } else { app.models_button.set_active(true) }
+            settle(300);
+            dump.push_str(&format!("==== {w}×{h} page {page}, window is {}×{}\n", app.window.width(), app.window.height()));
+            inspect(app.window.upcast_ref(), app.window.upcast_ref(), 0, &mut dump, &mut wrong);
+        }
+    }
+    if let Ok(file) = std::env::var("BLOOM_UI_DUMP") {
+        std::fs::write(file, dump).unwrap();
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

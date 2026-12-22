@@ -1,0 +1,10 @@
+#!/bin/sh
+# Builds bloom and adds it to your launcher. Models and ComfyUI stay in ./install.
+set -e
+cd "$(dirname "$0")/.."
+cargo build --release
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps
+ln -sf "$PWD/target/release/bloom" ~/.local/bin/bloom
+sed "s|^Exec=.*|Exec=$PWD/target/release/bloom|" data/io.github.cicalooo.bloom.desktop > ~/.local/share/applications/io.github.cicalooo.bloom.desktop
+cp data/io.github.cicalooo.bloom.svg ~/.local/share/icons/hicolor/scalable/apps/
+echo "bloom is in your launcher"

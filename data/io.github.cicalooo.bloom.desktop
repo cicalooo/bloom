@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=bloom
+Comment=Make and edit images with Krea 2 and MOSS
+Exec=bloom
+Icon=io.github.cicalooo.bloom
+Categories=Graphics;
+StartupNotify=true

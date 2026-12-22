@@ -143,6 +143,11 @@ pub static GROUPS: &[Group] = &[
     },
 ];
 
+/// The download that provides a file, if the catalogue has it.
+pub fn find(name: &str) -> Option<File> {
+    GROUPS.iter().flat_map(|g| g.items).flat_map(|i| i.files()).find(|f| f.name() == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,7 +155,6 @@ mod tests {
 
     #[test]
     fn every_recipe_can_be_downloaded() {
-        let names: Vec<String> = GROUPS.iter().flat_map(|g| g.items).flat_map(|i| i.files()).map(|f| f.name().to_owned()).collect();
         for mode in Mode::ALL {
             for s in speeds(mode) {
                 for lora in EditLora::ALL {
@@ -158,7 +162,7 @@ mod tests {
                     r.set_speed(s);
                     r.edit.lora = lora;
                     for need in Library::default().resolve(&r).unwrap_err() {
-                        assert!(names.contains(&need), "{need} is not in the catalogue");
+                        assert!(find(&need).is_some(), "{need} is not in the catalogue");
                     }
                 }
             }

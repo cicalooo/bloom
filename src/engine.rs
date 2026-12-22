@@ -283,7 +283,11 @@ impl Engine {
             let _slot = me.slots.clone().acquire_owned().await;
             let dest = paths::models().join(file.folder.dirs()[0]).join(file.name());
             let tell = |done, total| me.tell(Event::Download { file: name.clone(), state: Download::Progress(done, total) });
-            let end = hf::download(&me.http, &file.repo, &file.path, &dest, tell).await;
+            let end = if dest.exists() {
+                Err(anyhow!("{name} is already in your library. Rename or remove that file first"))
+            } else {
+                hf::download(&me.http, &file.repo, &file.path, &dest, tell).await
+            };
             me.downloads.lock().unwrap().remove(&name);
             me.tell(Event::Download { file: name.clone(), state: end.map_or_else(|e| Download::Failed(plain(&e)), |()| Download::Done) });
         });

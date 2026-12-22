@@ -7,4 +7,5 @@ pub mod library;
 pub mod paths;
 pub mod png_meta;
 pub mod recipe;
+pub mod ui;
 pub mod worker;

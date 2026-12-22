@@ -193,6 +193,16 @@ fn extra_models_config(roots: &[PathBuf]) -> String {
 mod tests {
     use super::*;
 
+    /// Setup over a finished install must change nothing and end ready.
+    #[test]
+    #[ignore = "needs the ComfyUI install and the network"]
+    fn setup_can_be_repeated() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let lines = std::cell::RefCell::new(vec![]);
+        rt.block_on(set_up(|l| lines.borrow_mut().push(l.to_owned()))).unwrap();
+        assert!(is_set_up() && !lines.borrow().iter().any(|l| l.contains("Cloning")), "{lines:?}");
+    }
+
     /// Starts each real worker on the CPU and checks it carries only its own edit nodes.
     /// Nothing is generated and no model is loaded.
     #[test]
