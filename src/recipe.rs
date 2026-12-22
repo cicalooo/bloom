@@ -29,26 +29,33 @@ impl Mode {
     }
 }
 
-/// Two ComfyUI processes that never share a custom_nodes folder, so each edit
-/// LoRA can only ever reach the node pack it was made for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Worker {
+/// The two versions of the Krea2Edit pack. One ComfyUI loads both under different node ids,
+/// so each edit LoRA can only ever reach the version it was made for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditNodes {
     Legacy,
-    Current,
+    V2,
 }
 
-impl Worker {
-    pub fn dir(self) -> &'static str {
+impl EditNodes {
+    pub fn version(self) -> &'static str {
         match self {
-            Worker::Legacy => "legacy",
-            Worker::Current => "current",
+            EditNodes::Legacy => "v1.2.5",
+            EditNodes::V2 => "v2.0.0",
         }
     }
 
-    pub fn node_pack(self) -> &'static str {
+    pub fn patch(self) -> &'static str {
         match self {
-            Worker::Legacy => "v1.2.5",
-            Worker::Current => "v2.0.0",
+            EditNodes::Legacy => "Krea2EditModelPatchLegacy",
+            EditNodes::V2 => "Krea2EditModelPatch",
+        }
+    }
+
+    pub fn encode(self) -> &'static str {
+        match self {
+            EditNodes::Legacy => "Krea2EditGroundedEncodeLegacy",
+            EditNodes::V2 => "Krea2EditGroundedEncode",
         }
     }
 }
@@ -65,10 +72,10 @@ pub enum EditLora {
 impl EditLora {
     pub const ALL: [EditLora; 3] = [EditLora::Identity12, EditLora::Identity2, EditLora::General2];
 
-    pub fn worker(self) -> Worker {
+    pub fn nodes(self) -> EditNodes {
         match self {
-            EditLora::Identity12 => Worker::Legacy,
-            _ => Worker::Current,
+            EditLora::Identity12 => EditNodes::Legacy,
+            EditLora::Identity2 | EditLora::General2 => EditNodes::V2,
         }
     }
 
@@ -260,11 +267,6 @@ impl Recipe {
         speeds(self.mode).iter().position(|s| s.steps == self.steps && s.lora == self.speed_lora.as_deref())
     }
 
-    /// `None` means the job needs no custom nodes and can run on whichever worker is up.
-    pub fn worker(&self) -> Option<Worker> {
-        (self.mode == Mode::Edit).then(|| self.edit.lora.worker())
-    }
-
     /// The text the model reads: the plain prompt, or the layout JSON once there are boxes.
     pub fn model_prompt(&self) -> String {
         if self.mode == Mode::Moss && self.layout.has_boxes() {
@@ -306,12 +308,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edit_loras_pick_their_worker_and_nothing_else_does() {
-        assert_eq!(EditLora::default().worker(), Worker::Legacy);
-        assert_eq!(EditLora::Identity2.worker(), Worker::Current);
-        assert_eq!(EditLora::General2.worker(), Worker::Current);
-        assert_eq!(Recipe::new(Mode::Krea).worker(), None);
-        assert_eq!(Recipe::new(Mode::Edit).worker(), Some(Worker::Legacy));
+    fn edits_start_on_the_legacy_nodes_and_v2_loras_leave_them() {
+        assert_eq!(Recipe::new(Mode::Edit).edit.lora.nodes(), EditNodes::Legacy);
+        assert_eq!(EditLora::Identity2.nodes(), EditNodes::V2);
+        assert_eq!(EditLora::General2.nodes(), EditNodes::V2);
     }
 
     #[test]

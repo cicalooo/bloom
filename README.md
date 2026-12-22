@@ -6,7 +6,12 @@ A native Linux app for making and editing images with Krea 2 and MOSS Image. Com
 - **MOSS** text to image in 4, 8, 25 or 50 steps, with boxes you draw for objects, people and text
 - **Edit** with Krea 2 Identity 1.2 (default), Identity 2 and General 2
 
-Identity 1.2 and the 2.0 adapters run in two separate ComfyUI processes, each with only its own version of the edit nodes. Only one runs at a time, so the GPU is never shared.
+Identity 1.2 and the 2.0 adapters each have their own workflow and their own nodes, side by side in one ComfyUI. Switching between them needs no restart.
+
+| Adapter | Edit nodes | Node ids |
+| --- | --- | --- |
+| Identity 1.2 | [comfyui-krea2edit](https://github.com/lbouaraba/comfyui-krea2edit) v1.2.5 | `Krea2EditModelPatchLegacy`, `Krea2EditGroundedEncodeLegacy` |
+| Identity 2, General 2 | the same pack, v2.0.0 | `Krea2EditModelPatch`, `Krea2EditGroundedEncode` |
 
 ## Install
 
@@ -37,8 +42,10 @@ Drop or paste an image to edit it, start from it, trace boxes over it, or reuse 
 
     cargo test                 # no GPU, no network, no ComfyUI
     scripts/ui-test            # the real window on a headless compositor
-    cargo test -- --ignored --skip the_whole_window   # real workers on the CPU, a real download
+    cargo test -- --ignored --skip the_whole_window   # the real ComfyUI on the CPU, a real download
 
 No test runs a model.
+
+`PLAN.md` is the plan bloom started from. Where the two differ, the code is right.
 
 GPL-3.0. Alegreya Sans is under the SIL Open Font License.

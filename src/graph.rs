@@ -1,6 +1,6 @@
 //! Turns a recipe into the node graph ComfyUI runs.
 //! Wiring follows Comfy's published Krea 2 and MOSS workflows and the Krea2Edit pack's own.
-use crate::recipe::{EditLora, Mode, PLACEMENTS, Recipe};
+use crate::recipe::{EditNodes, Mode, PLACEMENTS, Recipe};
 use serde_json::{Map, Value, json};
 
 /// Model files as ComfyUI names them, which can include a subfolder.
@@ -48,6 +48,7 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
     let (latent, positive, negative);
 
     if r.mode == Mode::Edit {
+        let nodes = r.edit.lora.nodes();
         latent = add("latent", empty, blank);
         let loaded: Vec<Value> = images
             .iter()
@@ -71,13 +72,13 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
             patch["source_image_b"] = loaded[1].clone();
             patch["ref_boost_a"] = r.edit.ref_boost_a.into();
         }
-        if r.edit.lora != EditLora::Identity12 {
+        if nodes == EditNodes::V2 {
             patch["ref_position"] = PLACEMENTS[r.edit.place.min(2)].into();
             if two {
                 patch["ref_position_a"] = PLACEMENTS[r.edit.place_a.min(2)].into();
             }
         }
-        model = add("edit", "Krea2EditModelPatch", patch);
+        model = add("edit", nodes.patch(), patch);
 
         let grounded = |prompt: &str| {
             let mut v = json!({ "clip": clip, "prompt": prompt, "image": loaded[0], "grounding_px": r.edit.grounding_px });
@@ -86,10 +87,10 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
             }
             v
         };
-        positive = add("positive", "Krea2EditGroundedEncode", grounded(&r.prompt));
+        positive = add("positive", nodes.encode(), grounded(&r.prompt));
         // Above CFG 1 the empty side has to see the image too, or the edit drifts.
         negative = if r.cfg > 1.0 {
-            add("negative", "Krea2EditGroundedEncode", grounded(""))
+            add("negative", nodes.encode(), grounded(""))
         } else {
             add("negative", "ConditioningZeroOut", json!({ "conditioning": positive }))
         };
@@ -127,14 +128,10 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
 mod tests {
     use super::*;
     use crate::layout::{Item, Rect};
-    use crate::recipe::{LoraUse, Source, Worker, speeds};
+    use crate::recipe::{EditLora, LoraUse, Source, speeds};
 
-    fn nodes(w: Worker) -> Value {
-        serde_json::from_str(match w {
-            Worker::Legacy => include_str!("../tests/fixtures/nodes_legacy.json"),
-            Worker::Current => include_str!("../tests/fixtures/nodes_current.json"),
-        })
-        .unwrap()
+    fn nodes() -> Value {
+        serde_json::from_str(include_str!("../tests/fixtures/nodes.json")).unwrap()
     }
 
     fn files(r: &Recipe) -> Files {
@@ -147,12 +144,12 @@ mod tests {
         }
     }
 
-    /// The checks ComfyUI makes before running, against definitions captured from the real workers.
+    /// The checks ComfyUI makes before running, against definitions captured from the real ComfyUI.
     fn check(graph: &Value, defs: &Value) {
         let graph = graph.as_object().unwrap();
         for (id, node) in graph {
             let class = node["class_type"].as_str().unwrap();
-            let def = defs.get(class).unwrap_or_else(|| panic!("{class} does not exist on this worker"));
+            let def = defs.get(class).unwrap_or_else(|| panic!("{class} does not exist"));
             let inputs = node["inputs"].as_object().unwrap();
             for (name, spec) in def["inputs"].as_object().unwrap() {
                 assert!(spec["required"] == false || inputs.contains_key(name), "{id} is missing {name}");
@@ -188,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn every_text_to_image_recipe_is_valid_on_both_workers() {
+    fn every_text_to_image_recipe_is_valid() {
         for mode in [Mode::Krea, Mode::Moss] {
             for s in speeds(mode) {
                 for start in [false, true] {
@@ -202,8 +199,8 @@ mod tests {
                     r.layout.items.push(Item { rect: Rect { x0: 0, y0: 0, x1: 64, y1: 64 }, ..Item::default() });
                     let images = if start { vec!["up.png".to_owned()] } else { vec![] };
                     let g = build(&r, &files(&r), &images);
-                    check(&g, &nodes(Worker::Legacy));
-                    check(&g, &nodes(Worker::Current));
+                    check(&g, &nodes());
+                    assert!(!g.to_string().contains("Krea2Edit"));
                     assert!(!g.to_string().contains("off.safetensors"));
                     assert_eq!(g["positive"]["inputs"]["text"].as_str().unwrap().contains("abs_centralized"), mode == Mode::Moss);
                     assert_eq!(g[SAMPLER]["inputs"]["denoise"] == 1.0, !start);
@@ -213,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn every_edit_recipe_is_valid_on_its_own_worker() {
+    fn every_edit_recipe_is_valid_and_keeps_to_its_own_nodes() {
         for lora in EditLora::ALL {
             for s in speeds(Mode::Edit) {
                 for count in 1..=2 {
@@ -224,11 +221,15 @@ mod tests {
                     r.sources = vec![source(); count];
                     let images = vec!["up.png".to_owned(); count];
                     let g = build(&r, &files(&r), &images);
-                    check(&g, &nodes(lora.worker()));
+                    check(&g, &nodes());
+                    let legacy = lora == EditLora::Identity12;
+                    let classes = g.as_object().unwrap().values().map(|n| n["class_type"].as_str().unwrap());
+                    let edit: Vec<&str> = classes.filter(|c| c.starts_with("Krea2Edit")).collect();
+                    assert!(edit.len() >= 2 && edit.iter().all(|c| c.ends_with("Legacy") == legacy), "{lora:?} uses {edit:?}");
                     let patch = &g["edit"]["inputs"];
-                    assert_eq!(patch.get("ref_position").is_some(), lora.worker() == Worker::Current);
+                    assert_eq!(patch.get("ref_position").is_some(), !legacy);
                     assert_eq!(patch.get("source_image_b").is_some(), count == 2);
-                    let grounded_negative = g["negative"]["class_type"] == "Krea2EditGroundedEncode";
+                    let grounded_negative = g["negative"]["class_type"] == lora.nodes().encode();
                     assert_eq!(grounded_negative, s.cfg > 1.0);
                 }
             }
@@ -237,10 +238,12 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "no input ref_position")]
-    fn a_v2_graph_cannot_pass_on_the_legacy_worker() {
+    fn a_v2_edit_cannot_pass_through_the_legacy_node() {
         let mut r = Recipe::new(Mode::Edit);
         r.edit.lora = EditLora::Identity2;
         r.sources = vec![source()];
-        check(&build(&r, &files(&r), &["up.png".to_owned()]), &nodes(Worker::Legacy));
+        let mut g = build(&r, &files(&r), &["up.png".to_owned()]);
+        g["edit"]["class_type"] = EditNodes::Legacy.patch().into();
+        check(&g, &nodes());
     }
 }

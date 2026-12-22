@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Everything ComfyUI needs lives here: checkout, venv, workers, models.
+/// Everything ComfyUI needs lives here: checkout, venv, custom nodes, models.
 /// `BLOOM_HOME` wins, then an `install/` folder next to the source tree, then XDG data.
 pub fn install() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();

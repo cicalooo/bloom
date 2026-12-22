@@ -1,9 +1,9 @@
-//! The background half of bloom: one job at a time, one worker at a time, events out.
+//! The background half of bloom: one ComfyUI, one job at a time, events out.
 use crate::catalogue::File;
 use crate::graph;
 use crate::library::Library;
 use crate::paths::{self, Settings};
-use crate::recipe::{Recipe, Worker};
+use crate::recipe::Recipe;
 use crate::worker::{self, Running};
 use crate::{hf, png_meta};
 use anyhow::{Context, Result, anyhow};
@@ -20,8 +20,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug)]
 pub enum Event {
-    Starting(Worker),
-    Ready(Worker),
+    Starting,
+    Ready,
     Started { id: u64, recipe: Box<Recipe>, waiting: usize },
     Step { id: u64, step: u32 },
     Preview { id: u64, image: Vec<u8> },
@@ -63,7 +63,7 @@ pub struct Engine {
     wake: Notify,
     cancel: Notify,
     next_id: AtomicU64,
-    /// Port of the worker that is up, 0 when none is.
+    /// Port of the ComfyUI that is up, 0 when none is.
     port: AtomicU16,
     downloads: Mutex<HashMap<String, AbortHandle>>,
     slots: Arc<Semaphore>,
@@ -111,7 +111,7 @@ impl Engine {
         self.cancel.notify_waiters();
     }
 
-    /// Asks the worker to drop its models from GPU memory. It loads them again when needed.
+    /// Asks ComfyUI to drop its models from GPU memory. It loads them again when needed.
     pub fn free_vram(self: &Arc<Self>) {
         let me = self.clone();
         self.rt.spawn(async move {
@@ -121,7 +121,7 @@ impl Engine {
 
     async fn post(&self, route: &str, body: Value) -> Result<reqwest::Response> {
         let port = self.port.load(Relaxed);
-        anyhow::ensure!(port != 0, "no worker is running");
+        anyhow::ensure!(port != 0, "ComfyUI is not running");
         Ok(self.http.post(format!("http://127.0.0.1:{port}/{route}")).json(&body).send().await?)
     }
 
@@ -144,7 +144,7 @@ impl Engine {
                 Some(Ok(path)) => Event::Done { id, path },
                 Some(Err(e)) => Event::Failed { id, problem: explain(e, running.as_mut()) },
                 None => {
-                    // Only bloom talks to this worker, so clearing everything is safe.
+                    // Only bloom talks to this ComfyUI, so clearing everything is safe.
                     let _ = self.post("queue", json!({ "clear": true })).await;
                     let _ = self.post("interrupt", json!({})).await;
                     Event::Cancelled { id }
@@ -161,11 +161,11 @@ impl Engine {
             anyhow!(Problem { title: "Some models are missing".into(), detail: format!("Get these from Models: {}", missing.join(", ")) })
         })?;
 
-        self.ensure_worker(r.worker(), running, &settings).await?;
+        self.ensure_running(running, &settings).await?;
         self.make(job, &files, &settings).await
     }
 
-    /// One job on the worker that is up: send the images and graph, follow it, keep the result.
+    /// One job on the ComfyUI that is up: send the images and graph, follow it, keep the result.
     async fn make(&self, job: &Job, files: &graph::Files, settings: &Settings) -> Result<PathBuf> {
         let r = &job.recipe;
         let port = self.port.load(Relaxed);
@@ -221,12 +221,11 @@ impl Engine {
         Err(anyhow!("ComfyUI stopped in the middle of the job"))
     }
 
-    /// Text-to-image needs no custom nodes, so it stays on whichever worker already has the GPU.
-    // shortcut: the idle worker is stopped, not parked, so a 1.2 / 2.0 switch costs one start-up; park it with /free if that grates
-    async fn ensure_worker(&self, want: Option<Worker>, running: &mut Option<Running>, s: &Settings) -> Result<()> {
+    /// Every mode shares one ComfyUI. It restarts only if it died or its start-up settings changed.
+    async fn ensure_running(&self, running: &mut Option<Running>, s: &Settings) -> Result<()> {
         if let Some(r) = running
             && r.alive()
-            && want.is_none_or(|w| w == r.worker)
+            && r.started_with(&s.extra_models, &s.comfy_args)
         {
             return Ok(());
         }
@@ -234,12 +233,11 @@ impl Engine {
         if let Some(old) = running.take() {
             old.stop().await;
         }
-        let worker = want.unwrap_or(Worker::Current);
-        self.tell(Event::Starting(worker));
-        let up = Running::start(worker, &s.extra_models, &s.comfy_args).await?;
+        self.tell(Event::Starting);
+        let up = Running::start(&s.extra_models, &s.comfy_args).await?;
         self.port.store(up.port, Relaxed);
         *running = Some(up);
-        self.tell(Event::Ready(worker));
+        self.tell(Event::Ready);
         Ok(())
     }
 

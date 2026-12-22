@@ -110,7 +110,9 @@ fn the_whole_window() {
     assert_eq!(app.next(), Next::SetUp);
     std::fs::create_dir_all(home.join("install/venv/bin")).unwrap();
     std::fs::write(home.join("install/venv/bin/python"), "").unwrap();
-    std::fs::write(home.join("install/.setup"), "v0.49.0 v1.2.5 v2.0.0").unwrap();
+    let (file, done) = worker::stamp();
+    assert!(file.starts_with(&home));
+    std::fs::write(file, done).unwrap();
     assert!(matches!(app.next(), Next::Download(f) if f.len() == 3));
     app.on_event(Event::Download { file: "krea2_turbo_int8_convrot.safetensors".into(), state: Download::Progress(5, 10) });
     assert!(matches!(app.next(), Next::Downloading(5, _)));

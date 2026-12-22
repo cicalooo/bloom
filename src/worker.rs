@@ -1,6 +1,6 @@
-//! Installing ComfyUI and running it as two separate processes, legacy and current.
+//! Installing ComfyUI with both versions of the edit nodes, and running it.
 use crate::paths;
-use crate::recipe::Worker;
+use crate::recipe::EditNodes;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,16 +11,26 @@ use tokio::process::{Child, Command};
 const COMFY: &str = "v0.49.0";
 const COMFY_REPO: &str = "https://github.com/comfyanonymous/ComfyUI";
 const EDIT_REPO: &str = "https://github.com/lbouaraba/comfyui-krea2edit";
-const WORKERS: [Worker; 2] = [Worker::Legacy, Worker::Current];
+/// Loads the untouched v1.2.5 pack from `pack/` and gives its nodes ids of their own.
+const LEGACY_IDS: &str = r#"from .pack import NODE_CLASS_MAPPINGS as _nodes
 
-fn stamp() -> (PathBuf, String) {
-    let want = format!("{COMFY} {} {}", Worker::Legacy.node_pack(), Worker::Current.node_pack());
+NODE_CLASS_MAPPINGS = {name + "Legacy": cls for name, cls in _nodes.items()}
+"#;
+
+/// The file that marks a finished setup, and what it must say for this version of bloom.
+pub(crate) fn stamp() -> (PathBuf, String) {
+    let want = format!("{COMFY} {} {} one", EditNodes::Legacy.version(), EditNodes::V2.version());
     (paths::install().join(".setup"), want)
 }
 
 pub fn is_set_up() -> bool {
     let (file, want) = stamp();
     std::fs::read_to_string(file).is_ok_and(|s| s == want) && python().exists()
+}
+
+/// ComfyUI's own folder for custom nodes, uploads and its log, apart from its code.
+fn base() -> PathBuf {
+    paths::install().join("base")
 }
 
 fn python() -> PathBuf {
@@ -35,10 +45,11 @@ pub async fn set_up(say: impl Fn(&str)) -> Result<()> {
     }
     say("Getting ComfyUI");
     checkout(COMFY_REPO, COMFY, &root.join("comfyui"), &say).await?;
-    for w in WORKERS {
-        say(&format!("Getting the {} edit nodes", w.dir()));
-        checkout(EDIT_REPO, w.node_pack(), &root.join("workers").join(w.dir()).join("custom_nodes/comfyui-krea2edit"), &say).await?;
-    }
+    say("Getting the edit nodes, legacy and 2.0");
+    let nodes = base().join("custom_nodes");
+    checkout(EDIT_REPO, EditNodes::V2.version(), &nodes.join("krea2edit_v2"), &say).await?;
+    checkout(EDIT_REPO, EditNodes::Legacy.version(), &nodes.join("krea2edit_legacy/pack"), &say).await?;
+    paths::write_atomic(&nodes.join("krea2edit_legacy/__init__.py"), LEGACY_IDS.as_bytes())?;
     let venv = root.join("venv");
     if !python().exists() {
         say("Getting Python");
@@ -100,18 +111,19 @@ async fn run(cmd: &mut Command, say: &impl Fn(&str)) -> Result<()> {
 }
 
 pub struct Running {
-    pub worker: Worker,
     pub port: u16,
     child: Child,
     log: PathBuf,
+    extra_models: Vec<PathBuf>,
+    extra_args: String,
 }
 
 impl Running {
-    pub async fn start(worker: Worker, extra_models: &[PathBuf], extra_args: &str) -> Result<Running> {
+    pub async fn start(extra_models: &[PathBuf], extra_args: &str) -> Result<Running> {
         let root = paths::install();
-        let base = root.join("workers").join(worker.dir());
+        let base = base();
         let log = base.join("comfyui.log");
-        let out = std::fs::File::create(&log).context("The worker folder is missing. Set up ComfyUI again")?;
+        let out = std::fs::File::create(&log).context("The ComfyUI folder is missing. Set up ComfyUI again")?;
         let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
 
         let mut cmd = Command::new(python());
@@ -133,7 +145,7 @@ impl Running {
             .stdout(out.try_clone()?)
             .stderr(out)
             .kill_on_drop(true);
-        // SAFETY: prctl is async-signal-safe. The worker must not outlive bloom and keep the GPU.
+        // SAFETY: prctl is async-signal-safe. ComfyUI must not outlive bloom and keep the GPU.
         unsafe {
             cmd.pre_exec(|| match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) {
                 0 => Ok(()),
@@ -141,7 +153,7 @@ impl Running {
             });
         }
         let child = cmd.spawn().context("ComfyUI is not set up yet")?;
-        let mut me = Running { worker, port, child, log };
+        let mut me = Running { port, child, log, extra_models: extra_models.into(), extra_args: extra_args.into() };
         let http = reqwest::Client::new();
         for _ in 0..600 {
             if !me.alive() {
@@ -155,6 +167,11 @@ impl Running {
         bail!("ComfyUI did not answer within two minutes.\n{}", me.log_tail())
     }
 
+    /// ComfyUI reads these only while starting.
+    pub fn started_with(&self, extra_models: &[PathBuf], extra_args: &str) -> bool {
+        self.extra_models == extra_models && self.extra_args == extra_args
+    }
+
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
@@ -165,7 +182,7 @@ impl Running {
         lines[lines.len().saturating_sub(15)..].join("\n")
     }
 
-    /// Returns once the process is gone, so its GPU memory is free for the other worker.
+    /// Returns once the process is gone, so its GPU memory is free for the next one.
     pub async fn stop(mut self) {
         if let Some(pid) = self.child.id() {
             // SAFETY: the child has not been reaped, so its pid is still ours.
@@ -203,26 +220,29 @@ mod tests {
         assert!(is_set_up() && !lines.borrow().iter().any(|l| l.contains("Cloning")), "{lines:?}");
     }
 
-    /// Starts each real worker on the CPU and checks it carries only its own edit nodes.
-    /// Nothing is generated and no model is loaded.
+    /// Starts the real ComfyUI on the CPU and checks both edit versions are there, each from its own
+    /// pack. Nothing is generated and no model is loaded.
     #[test]
     #[ignore = "needs the ComfyUI install"]
-    fn workers_start_apart_and_stop() {
+    fn both_edit_versions_load_and_comfyui_stops() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let extra = [std::env::temp_dir()];
-            let (a, b) = tokio::join!(Running::start(Worker::Legacy, &extra, "--cpu"), Running::start(Worker::Current, &extra, "--cpu"));
-            for (run, has_placement) in [(a.unwrap(), false), (b.unwrap(), true)] {
-                let url = format!("http://127.0.0.1:{}/object_info/Krea2EditModelPatch", run.port);
-                let v: serde_json::Value = reqwest::get(url).await.unwrap().json().await.unwrap();
-                let optional = &v["Krea2EditModelPatch"]["input"]["optional"];
-                assert!(optional.is_object());
-                assert_eq!(optional.get("ref_position").is_some(), has_placement);
-                let pid = run.child.id().unwrap() as i32;
-                run.stop().await;
-                // SAFETY: signal 0 only asks whether the process exists.
-                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            let run = Running::start(&extra, "--cpu").await.unwrap();
+            assert!(run.started_with(&extra, "--cpu") && !run.started_with(&[], "--cpu"));
+            let url = format!("http://127.0.0.1:{}/object_info", run.port);
+            let all: serde_json::Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+            for (nodes, pack) in [(EditNodes::Legacy, "custom_nodes.krea2edit_legacy"), (EditNodes::V2, "custom_nodes.krea2edit_v2")] {
+                for id in [nodes.patch(), nodes.encode()] {
+                    assert_eq!(all[id]["python_module"], pack, "{id}");
+                }
+                let placement = all[nodes.patch()]["input"]["optional"].get("ref_position");
+                assert_eq!(placement.is_some(), nodes == EditNodes::V2);
             }
+            let pid = run.child.id().unwrap() as i32;
+            run.stop().await;
+            // SAFETY: signal 0 only asks whether the process exists.
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         });
     }
 }

@@ -112,7 +112,7 @@ pub static GROUPS: &[Group] = &[
         items: &[
             Item {
                 title: "Identity 1.2",
-                about: "The default editor, runs on its own legacy worker",
+                about: "The default editor, with its own legacy nodes",
                 files: &[(EDIT, "krea2_identity_edit_v1_2.safetensors", Folder::Loras, 1830)],
             },
             Item {

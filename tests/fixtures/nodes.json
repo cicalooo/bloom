@@ -535,5 +535,97 @@
   "outputs": [
    "CONDITIONING"
   ]
+ },
+ "Krea2EditModelPatchLegacy": {
+  "inputs": {
+   "model": {
+    "type": "MODEL",
+    "required": true
+   },
+   "source_latent": {
+    "type": "LATENT",
+    "required": true
+   },
+   "source_latent_b": {
+    "type": "LATENT",
+    "required": false
+   },
+   "ref_boost": {
+    "type": "FLOAT",
+    "required": false,
+    "min": 0.0,
+    "max": 1000.0
+   },
+   "ref_boost_a": {
+    "type": "FLOAT",
+    "required": false,
+    "min": 0.0,
+    "max": 1000.0
+   },
+   "fit_mode": {
+    "type": "COMBO",
+    "required": false,
+    "options": [
+     "fit",
+     "crop (legacy)"
+    ]
+   },
+   "ref_boost_mask": {
+    "type": "MASK",
+    "required": false
+   },
+   "vae": {
+    "type": "VAE",
+    "required": false
+   },
+   "source_image": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "source_image_b": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "target_latent": {
+    "type": "LATENT",
+    "required": false
+   }
+  },
+  "outputs": [
+   "MODEL"
+  ]
+ },
+ "Krea2EditGroundedEncodeLegacy": {
+  "inputs": {
+   "clip": {
+    "type": "CLIP",
+    "required": true
+   },
+   "prompt": {
+    "type": "STRING",
+    "required": true
+   },
+   "image": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "image_b": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "grounding_px": {
+    "type": "INT",
+    "required": false,
+    "min": 0,
+    "max": 4096
+   },
+   "system_prompt": {
+    "type": "STRING",
+    "required": false
+   }
+  },
+  "outputs": [
+   "CONDITIONING"
+  ]
  }
 }

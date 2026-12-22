@@ -12,7 +12,7 @@ use crate::catalogue::{self, File};
 use crate::engine::{Download, Engine, Event, Problem, plain};
 use crate::library::{self, Family, Library};
 use crate::paths::Settings;
-use crate::recipe::{EditLora, LoraUse, Mode, Recipe, Source, Worker, size_for, size_like, speeds};
+use crate::recipe::{EditLora, EditNodes, LoraUse, Mode, Recipe, Source, size_for, size_like, speeds};
 use crate::{hf, png_meta, worker};
 use bench::{AREAS, Bench, SAMPLERS, SCHEDULERS, SHAPES, Slot};
 use canvas::Canvas;
@@ -357,11 +357,11 @@ impl App {
         }
         b.change.parent().unwrap().set_visible(!r.sources.is_empty());
         if r.mode == Mode::Edit {
-            let (two, v2) = (r.sources.len() > 1, r.edit.lora.worker() == Worker::Current);
+            let (two, v2) = (r.sources.len() > 1, r.edit.lora.nodes() == EditNodes::V2);
             b.adapter_note.set_label(match r.edit.lora {
-                EditLora::Identity12 => "Keeps a person or subject recognisable. Runs on the legacy worker",
-                EditLora::Identity2 => "Puts a person into a new scene, pose or outfit. Runs on the 2.0 worker",
-                EditLora::General2 => "Removes, recolours, relights, restyles and rewrites text. Runs on the 2.0 worker",
+                EditLora::Identity12 => "Keeps a person or subject recognisable. Uses the legacy edit nodes",
+                EditLora::Identity2 => "Puts a person into a new scene, pose or outfit. Uses the 2.0 edit nodes",
+                EditLora::General2 => "Removes, recolours, relights, restyles and rewrites text. Uses the 2.0 edit nodes",
             });
             for (row, show) in [(0, two), (2, v2), (3, v2 && two)] {
                 for col in 0..2 {
@@ -480,11 +480,8 @@ impl App {
     pub fn on_event(self: &Rc<Self>, e: Event) {
         let b = &self.bench;
         match e {
-            Event::Starting(w) => b.status.set_label(match w {
-                Worker::Legacy => "Starting the legacy worker",
-                Worker::Current => "Starting ComfyUI",
-            }),
-            Event::Ready(_) => b.status.set_label("Loading models"),
+            Event::Starting => b.status.set_label("Starting ComfyUI"),
+            Event::Ready => b.status.set_label("Loading models"),
             Event::Started { id, recipe, .. } => {
                 self.running.set(Some(id));
                 self.steps.set(recipe.steps);
@@ -950,10 +947,15 @@ impl App {
         }
         part.append(&label("Images are saved in"));
         part.append(&folder);
-        part.append(&label("Extra ComfyUI arguments, used at its next start"));
+        part.append(&label("Extra ComfyUI arguments, used from the next image"));
         part.append(&args);
-        self.settings_menu.set_popover(Some(&gtk::Popover::builder().child(&part).build()));
-        args.connect_changed(glib::clone!(#[strong(rename_to = app)] self, move |e| app.engine.settings.lock().unwrap().comfy_args = e.text().into()));
+        let menu = gtk::Popover::builder().child(&part).build();
+        self.settings_menu.set_popover(Some(&menu));
+        // Taken on close: a change restarts ComfyUI, so half-typed arguments must never reach a queued image.
+        menu.connect_closed(glib::clone!(#[strong(rename_to = app)] self, #[weak] args, move |_| {
+            app.engine.settings.lock().unwrap().comfy_args = args.text().trim().into();
+            app.save_session();
+        }));
         folder.connect_clicked(glib::clone!(#[strong(rename_to = app)] self, move |b| {
             let b = b.clone();
             gtk::FileDialog::builder().title("Save images in").build().select_folder(Some(&app.window), gio::Cancellable::NONE, glib::clone!(#[strong] app, move |f| {
@@ -1239,7 +1241,7 @@ impl App {
         self.models.set_up.set_visible(!ready);
         self.models.set_up.set_sensitive(!self.setting_up.get());
         if ready {
-            self.models.setup_note.set_label("Ready. The legacy and 2.0 edit nodes run in separate workers.");
+            self.models.setup_note.set_label("Ready, with the legacy and 2.0 edit nodes side by side.");
         }
     }
 
