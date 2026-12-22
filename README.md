@@ -70,4 +70,4 @@ No test runs a model.
 
 `PLAN.md` is the plan bloom started from. Where the two differ, the code is right.
 
-GPL-3.0. Alegreya Sans is under the SIL Open Font License.
+GPL-3.0. bloom ships no fonts: it uses your desktop's, or another installed one you pick in Settings.

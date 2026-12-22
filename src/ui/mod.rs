@@ -42,21 +42,28 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
-/// Fonts and stylesheet. `complain` hears about anything in the stylesheet GTK does not accept.
+/// Neutral interface fonts. bloom ships none, so only those already installed are offered.
+const FONTS: [&str; 10] = ["Noto Sans", "Adwaita Sans", "Inter", "Cantarell", "DejaVu Sans", "Liberation Sans", "FreeSans", "Ubuntu Sans", "Roboto", "Open Sans"];
+
+fn installed_fonts(w: &impl IsA<gtk::Widget>) -> Vec<&'static str> {
+    let have: Vec<String> = w.pango_context().list_families().iter().map(|f| f.name().to_string()).collect();
+    FONTS.into_iter().filter(|f| have.iter().any(|h| h == f)).collect()
+}
+
+/// Uses one of `FONTS`, or the desktop's own font for anything else.
+pub fn use_font(name: &str) {
+    thread_local!(static CSS: gtk::CssProvider = {
+        let css = gtk::CssProvider::new();
+        let display = gdk::Display::default().expect("a display");
+        gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+        css
+    });
+    let rule = FONTS.iter().find(|f| **f == name).map(|f| format!("window {{ font-family: \"{f}\", sans-serif; }}"));
+    CSS.with(|css| css.load_from_string(&rule.unwrap_or_default()));
+}
+
+/// The stylesheet. `complain` hears about anything in it GTK does not accept.
 pub fn load_look(complain: impl Fn(String) + 'static) {
-    use gtk::pango::prelude::FontMapExt;
-    let dir = glib::user_cache_dir().join("bloom/fonts");
-    for (name, bytes) in [
-        ("AlegreyaSans-Regular.ttf", &include_bytes!("../../assets/fonts/AlegreyaSans-Regular.ttf")[..]),
-        ("AlegreyaSans-Medium.ttf", include_bytes!("../../assets/fonts/AlegreyaSans-Medium.ttf")),
-        ("AlegreyaSans-Bold.ttf", include_bytes!("../../assets/fonts/AlegreyaSans-Bold.ttf")),
-    ] {
-        let file = dir.join(name);
-        let kept = std::fs::metadata(&file).is_ok_and(|m| m.len() == bytes.len() as u64);
-        if kept || crate::paths::write_atomic(&file, bytes).is_ok() {
-            let _ = pangocairo::FontMap::default().add_font_file(&file);
-        }
-    }
     let css = gtk::CssProvider::new();
     css.connect_parsing_error(move |_, at, e| complain(format!("line {}: {e}", at.start_location().lines() + 1)));
     css.load_from_string(include_str!("style.css"));
@@ -141,6 +148,7 @@ impl App {
             drafts[saved.mode as usize] = saved.clone();
         }
         let mode = Mode::ALL[settings.mode.min(2)];
+        use_font(&settings.font);
         let (engine, events) = Engine::start(settings);
 
         // Header: modes on the left, models and machine on the right.
@@ -1028,6 +1036,19 @@ impl App {
         }
         part.append(&label("Images are saved in"));
         part.append(&folder);
+        let fonts = installed_fonts(&self.window);
+        let names: Vec<&str> = std::iter::once("Same as the desktop").chain(fonts.iter().copied()).collect();
+        let font = gtk::DropDown::from_strings(&names);
+        font.update_property(&[gtk::accessible::Property::Label("Font")]);
+        let now = self.engine.settings.lock().unwrap().font.clone();
+        font.set_selected(fonts.iter().position(|f| *f == now).map_or(0, |n| n as u32 + 1));
+        font.connect_selected_notify(glib::clone!(#[strong(rename_to = app)] self, move |d| {
+            let name = d.selected().checked_sub(1).and_then(|n| fonts.get(n as usize)).copied().unwrap_or_default();
+            use_font(name);
+            app.engine.settings.lock().unwrap().font = name.into();
+        }));
+        part.append(&label("Font"));
+        part.append(&font);
         part.append(&label("Extra ComfyUI arguments, used from the next image"));
         part.append(&args);
         let menu = gtk::Popover::builder().child(&part).build();

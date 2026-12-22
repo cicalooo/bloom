@@ -22,12 +22,16 @@ window {
   --pollen: #ffc83d;
   background: var(--bench);
   color: var(--chalk);
-  font-family: "Alegreya Sans", sans-serif;
-  font-size: 14px;
-  font-feature-settings: "lnum", "tnum";
+  font-size: 13px;
+  font-feature-settings: "tnum";
 }
 
-headerbar { background: var(--bench); border: none; box-shadow: none; min-height: 36px; padding: 0 4px; }
+/* Desktop themes pad and shape the title bar in their own ways, so every part of it is set here.
+   Breeze draws the window buttons as backgrounds and hides their icons; bloom shows the icons. */
+headerbar { background: var(--bench); border: none; box-shadow: none; min-height: 30px; padding: 0 4px; margin: 0; }
+headerbar > windowhandle > box { min-height: 0; padding: 0; margin: 0; }
+headerbar button { margin: 0; min-height: 20px; }
+headerbar menubutton, headerbar entry { margin: 0; }
 
 button, dropdown > button, menubutton > button {
   background: var(--raised);
@@ -48,8 +52,10 @@ button.quiet { background: none; }
 button.quiet:hover { background: var(--raised); }
 button.quiet:checked { background: var(--accent); }
 headerbar windowcontrols { margin: 0; }
-headerbar windowcontrols > button { background: none; padding: 2px; margin: 0; }
+headerbar windowcontrols > button { background: none; border: none; padding: 3px 5px; margin: 0; min-width: 16px; min-height: 16px; }
+headerbar windowcontrols > button > image { color: var(--chalk); background: none; box-shadow: none; padding: 0; margin: 0; min-width: 16px; min-height: 16px; -gtk-icon-size: 16px; }
 headerbar windowcontrols > button:hover { background: var(--raised); }
+headerbar windowcontrols > button.close:hover { background: #c0392b; }
 
 button:focus-visible, dropdown > button:focus-visible, textview:focus-within, entry:focus-within,
 spinbutton:focus-within, .slot:focus-visible, .boxes:focus-visible, scale:focus-visible > trough {
@@ -58,7 +64,7 @@ spinbutton:focus-within, .slot:focus-visible, .boxes:focus-visible, scale:focus-
 }
 
 /* Modes read as words on the bench; the chosen one is underlined in the accent. */
-.modes > button { background: none; border-radius: 0; font-size: 15px; font-weight: 500; padding: 5px 11px 3px; color: var(--ash); border-bottom: 2px solid transparent; }
+.modes > button { background: none; border-radius: 0; font-size: 13px; font-weight: 500; padding: 3px 10px 2px; color: var(--ash); border-bottom: 2px solid transparent; }
 .modes > button:hover { color: var(--chalk); }
 .modes > button:checked { background: none; color: var(--chalk); border-bottom-color: var(--accent); }
 
@@ -68,12 +74,12 @@ spinbutton:focus-within, .slot:focus-visible, .boxes:focus-visible, scale:focus-
 .booth { background: var(--booth); }
 
 .field-name { color: var(--ash); }
-.note { color: var(--ash); font-size: 13px; }
-.group-title { font-size: 16px; font-weight: 700; }
-.row-title { font-weight: 500; font-size: 15px; }
+.note { color: var(--ash); font-size: 12px; }
+.group-title { font-size: 15px; font-weight: 700; }
+.row-title { font-weight: 500; font-size: 13px; }
 
 textview, textview > text { background: var(--well); color: var(--chalk); caret-color: var(--accent); }
-.prompt { background: var(--well); border-radius: 5px; font-size: 15px; }
+.prompt { background: var(--well); border-radius: 5px; font-size: 13px; }
 entry, spinbutton { background: var(--well); color: var(--chalk); border: none; box-shadow: none; border-radius: 5px; min-height: 26px; padding-top: 0; padding-bottom: 0; }
 entry { padding-left: 8px; padding-right: 8px; }
 spinbutton > button { background: none; border-radius: 0; padding: 0 5px; }
@@ -95,7 +101,7 @@ progressbar > trough > progress { background: var(--accent); min-height: 4px; bo
 .steps > button:hover { background: #2e2e2e; color: var(--chalk); }
 .steps > button:checked { background: none; color: var(--chalk); font-weight: 700; }
 
-.generate { background: var(--accent); color: var(--accent-ink); font-size: 16px; font-weight: 700; min-height: 30px; padding: 2px 12px; }
+.generate { background: var(--accent); color: var(--accent-ink); font-size: 14px; font-weight: 700; min-height: 30px; padding: 2px 12px; }
 .generate:hover { background: #0960e6; }
 .generate:active { background: #0853c7; }
 .generate:disabled { background: var(--raised); color: var(--ash); }
@@ -116,7 +122,6 @@ progressbar > trough > progress { background: var(--accent); min-height: 4px; bo
 .boxes-list > row:drop(active) { border-top: 2px solid var(--accent); }
 .box-row { padding: 2px 3px; border-radius: 5px; }
 .box-row.chosen { background: var(--raised); }
-.box-row .prompt { font-size: 14px; }
 
 .problem { background: #4a2622; color: var(--chalk); padding: 8px 12px; }
 .toast { background: var(--raised); color: var(--chalk); padding: 7px 14px; border-radius: 5px; margin-bottom: 14px; }
@@ -126,4 +131,4 @@ popover > contents { background: var(--bench); color: var(--chalk); border: 1px 
 popover.menu modelbutton { min-height: 24px; padding: 1px 8px; }
 popover.menu modelbutton:hover, dropdown listview > row:hover { background: var(--raised); }
 dropdown listview > row { padding: 3px 8px; min-height: 20px; }
-.code { font-family: monospace; font-size: 13px; }
+.code { font-family: monospace; font-size: 12px; }

@@ -81,6 +81,37 @@ fn picture(path: &Path, w: i32, h: i32) {
     p.savev(path, "png", &[]).unwrap();
 }
 
+fn every(w: &gtk::Widget, f: &mut impl FnMut(&gtk::Widget)) {
+    f(w);
+    let mut c = w.first_child();
+    while let Some(child) = c {
+        every(&child, f);
+        c = child.next_sibling();
+    }
+}
+
+/// The window buttons can be seen, and the title bar is no taller than a usual one.
+fn check_title_bar(app: &App) {
+    let bar = app.window.titlebar().unwrap();
+    let mut seen = 0;
+    every(&bar, &mut |w| {
+        if w.is::<gtk::Image>() && w.ancestor(gtk::WindowControls::static_type()).is_some() && w.is_mapped() {
+            seen += 1;
+            assert!(w.color().alpha() > 0.9 && w.color().red() > 0.7, "a window button is drawn in {}", w.color());
+            assert!(w.width() >= 14 && w.height() >= 14, "a window button is {}×{}", w.width(), w.height());
+        }
+    });
+    assert_eq!(seen, 3, "window buttons");
+    let mut parts = String::new();
+    every(&bar, &mut |w| {
+        let need = w.measure(gtk::Orientation::Vertical, -1).0;
+        if need > 24 {
+            parts.push_str(&format!("\n  {} {:?} needs {need}", w.css_name(), w.css_classes()));
+        }
+    });
+    assert!(bar.height() <= 32, "the title bar is {} high{parts}", bar.height());
+}
+
 #[test]
 #[ignore = "needs a display, run scripts/ui-test"]
 fn the_whole_window() {
@@ -111,8 +142,39 @@ fn the_whole_window() {
     let app = App::new(&gtk_app, Settings { outputs: home.join("out"), ..Settings::default() });
     app.window.present();
     settle(400);
-    let font = app.window.pango_context().load_font(&gtk::pango::FontDescription::from_string("Alegreya Sans 12")).unwrap();
-    assert_eq!(font.describe().family().as_deref(), Some("Alegreya Sans"));
+    // Whatever is installed is offered, and picking one changes the window at once.
+    let family = |w: &gtk::Widget| w.pango_context().font_description().and_then(|d| d.family().map(|f| f.to_string())).unwrap_or_default();
+    let (desktop, fonts) = (family(app.bench.prompt.upcast_ref()), installed_fonts(&app.window));
+    for name in &fonts {
+        use_font(name);
+        settle(50);
+        assert!(family(app.bench.prompt.upcast_ref()).starts_with(name), "{} is not {name}", family(app.bench.prompt.upcast_ref()));
+    }
+    use_font("\"; } * { color: red");
+    settle(50);
+    assert_eq!(family(app.bench.prompt.upcast_ref()), desktop);
+    println!("desktop font {desktop}, offered {fonts:?}");
+    // The Font list in Settings does the same, and is remembered once Settings closes.
+    let menu = app.settings_menu.popover().unwrap();
+    let mut list = None;
+    every(menu.upcast_ref(), &mut |w| {
+        if let Some(d) = w.downcast_ref::<gtk::DropDown>() {
+            if d.model().and_downcast::<gtk::StringList>().is_some_and(|m| m.string(0).as_deref() == Some("Same as the desktop")) {
+                list = Some(d.clone());
+            }
+        }
+    });
+    let list = list.expect("a font list in Settings");
+    for (at, name) in [(1, fonts[0]), (0, "")] {
+        app.settings_menu.popup();
+        settle(200);
+        list.set_selected(at);
+        settle(50);
+        assert!(family(app.bench.prompt.upcast_ref()).starts_with(if at == 0 { &desktop } else { name }));
+        app.settings_menu.popdown();
+        settle(300);
+        assert_eq!(Settings::load().font, name);
+    }
 
     // The main button walks through setup, then downloads, then a prompt, then Generate.
     assert_eq!(app.next(), Next::SetUp);
@@ -298,17 +360,33 @@ fn the_whole_window() {
     assert!(app.zones.height() <= 48 && app.zones.width() < app.booth.width(), "drop row is {}×{}", app.zones.width(), app.zones.height());
     app.zones.set_visible(false);
 
-    // Every page, at the default size and at a small laptop's.
+    // The desktop's theme gets its say below bloom's own stylesheet, so check on KDE's and on GTK's.
+    let settings = gtk::Settings::default().unwrap();
+    settings.set_gtk_decoration_layout(Some("icon:minimize,maximize,close"));
+    settings.set_gtk_icon_theme_name(Some("breeze-dark"));
+    for theme in ["Default", "Breeze"] {
+        settings.set_gtk_theme_name(Some(theme));
+        settle(300);
+        println!("theme {theme}: title bar {} high", app.window.titlebar().unwrap().height());
+        check_title_bar(&app);
+    }
+
+    // Every page, in every font, at the default size and at a small laptop's.
     let mut dump = String::new();
     let mut wrong = vec![];
-    for (w, h) in [(1280, 800), (1000, 640)] {
+    for (font, (w, h)) in std::iter::once("").chain(fonts).flat_map(|f| [(1280, 800), (1000, 640)].map(|s| (f, s))) {
+        use_font(font);
+        let was = wrong.len();
         app.window.set_default_size(w, h);
         for page in 0..4 {
             if page < 3 { app.open_mode(Mode::ALL[page]) } else { app.models_button.set_active(true) }
-            settle(300);
-            dump.push_str(&format!("==== {w}×{h} page {page}, window is {}×{}\n", app.window.width(), app.window.height()));
+            settle(150);
+            dump.push_str(&format!("==== {w}×{h} page {page} {font}, window is {}×{}\n", app.window.width(), app.window.height()));
             inspect(app.window.upcast_ref(), app.window.upcast_ref(), 0, &mut dump, &mut wrong);
         }
+        assert!(app.bench.root.width() <= 360, "the bench is {} wide in {font}", app.bench.root.width());
+        wrong[was..].iter_mut().for_each(|w| w.push_str(&format!(" ({font} {width}×{height})", width = app.window.width(), height = app.window.height())));
+        check_title_bar(&app);
     }
     if let Ok(file) = std::env::var("BLOOM_UI_DUMP") {
         std::fs::write(file, dump).unwrap();

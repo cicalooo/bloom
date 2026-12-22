@@ -40,6 +40,8 @@ pub struct Settings {
     /// Other ComfyUI-style model folders to read from.
     pub extra_models: Vec<PathBuf>,
     pub comfy_args: String,
+    /// An interface font by name; empty follows the desktop.
+    pub font: String,
     /// The three benches as they were left, in `Mode` order.
     pub drafts: Vec<Recipe>,
     pub mode: usize,
@@ -53,6 +55,7 @@ impl Default for Settings {
             outputs: pictures.join("bloom"),
             extra_models: vec![],
             comfy_args: String::new(),
+            font: String::new(),
             drafts: vec![],
             mode: 0,
         }

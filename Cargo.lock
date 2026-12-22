@@ -104,7 +104,6 @@ dependencies = [
  "gtk4",
  "libc",
  "nvml-wrapper",
- "pango",
  "pangocairo",
  "reqwest",
  "serde",
