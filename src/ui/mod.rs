@@ -1329,6 +1329,10 @@ impl App {
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(glib::clone!(#[strong(rename_to = app)] self, move |_, key, _, mods| {
             let focus = gtk::prelude::GtkWindowExt::focus(&app.window);
+            // With nothing focused, after a click on empty space, the box canvas still gets its keys.
+            if focus.is_none() && app.canvas.area.is_mapped() && key != gdk::Key::Tab && app.canvas.key(key, mods) == glib::Propagation::Stop {
+                return glib::Propagation::Stop;
+            }
             let on_image = focus.is_some_and(|f| f.is_ancestor(&app.strip.root) || f == *app.viewer.upcast_ref::<gtk::Widget>());
             match key {
                 gdk::Key::Escape if app.running.get().is_some() => app.engine.cancel_all(),

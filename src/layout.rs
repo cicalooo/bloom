@@ -15,6 +15,15 @@ pub enum Label {
 impl Label {
     pub const ALL: [Label; 3] = [Label::Object, Label::Character, Label::Text];
 
+    /// The type as the interface names it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Label::Object => "Object",
+            Label::Character => "Person",
+            Label::Text => "Text",
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Label::Object => "object",

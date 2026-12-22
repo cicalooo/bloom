@@ -1,6 +1,6 @@
 //! Drawing MOSS layout boxes over a blank canvas, a traced image or the last result.
-use crate::layout::{Item, Layout, MIN_SIDE, Rect};
-use gtk::cairo::Context;
+use crate::layout::{Item, Label, Layout, MIN_SIDE, Rect};
+use gtk::cairo::{Context, LinearGradient};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
@@ -23,6 +23,24 @@ pub fn colour(n: usize) -> (f64, f64, f64) {
 
 const GRID: i32 = 16;
 
+/// What the Keys button lists.
+const KEYS: [(&str, &str); 14] = [
+    ("M", "Move boxes, and draw on empty space"),
+    ("D", "Draw, even on top of other boxes"),
+    ("Shift+drag", "Draw over a box just this once"),
+    ("Ctrl+drag", "Move the chosen box from anywhere"),
+    ("Alt+drag", "Ignore snapping"),
+    ("Click again", "Choose the box underneath"),
+    ("Tab, Shift+Tab", "Next box, previous box"),
+    ("Enter", "Write the caption, Enter again to come back"),
+    ("1, 2, 3", "Object, Person, Text"),
+    ("Arrows", "Move by 1 px, with Shift by 16"),
+    ("Ctrl+arrows", "Resize by 1 px, with Shift by 16"),
+    ("L, H, Delete", "Lock, leave out, remove"),
+    ("Ctrl+D, Ctrl+Z, Ctrl+Shift+Z", "Duplicate, undo, redo"),
+    ("Esc", "Cancel a drag, stop drawing, let go of the box"),
+];
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Edges {
     left: bool,
@@ -44,19 +62,49 @@ pub enum Change {
     Moved,
     /// Boxes were added, removed or reordered.
     List,
-    /// A box was just drawn and wants its caption.
+    /// The chosen box wants its caption: it was just drawn, or Enter was pressed.
     Drawn,
     Selected,
 }
+
+/// The boxes and which one was chosen, as undo brings them back.
+type Step = (Layout, Option<usize>);
 
 #[derive(Default)]
 struct State {
     layout: Layout,
     size: (u32, u32),
     selected: Option<usize>,
-    undo: Vec<Layout>,
-    redo: Vec<Layout>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     drag: Option<Drag>,
+    /// How things were when the drag began.
+    before: Option<Step>,
+    /// Where the chosen box was pressed a second time, to reach the one underneath.
+    again: Option<(i32, i32)>,
+}
+
+impl State {
+    fn keep(&mut self, was: Step) {
+        if self.undo.last().is_none_or(|u| u.0 != was.0) {
+            self.undo.push(was);
+            if self.undo.len() > 200 {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+    }
+
+    /// The chosen box, if it can be moved.
+    fn movable(&self) -> Option<usize> {
+        self.selected.filter(|&n| self.layout.items.get(n).is_some_and(|i| !i.hidden && !i.locked))
+    }
+
+    /// Boxes under a point that a press can take hold of, topmost first.
+    fn stack(&self, x: i32, y: i32) -> Vec<usize> {
+        let open = |i: &Item| !i.hidden && !i.locked && i.rect.contains(x, y);
+        (0..self.layout.items.len()).rev().filter(|&n| open(&self.layout.items[n])).collect()
+    }
 }
 
 pub struct Canvas {
@@ -66,6 +114,9 @@ pub struct Canvas {
     pub area: gtk::DrawingArea,
     frame: gtk::AspectFrame,
     readout: gtk::Label,
+    move_tool: gtk::ToggleButton,
+    pub draw_tool: gtk::ToggleButton,
+    pointer: Cell<(f64, f64)>,
     state: RefCell<State>,
     changed: RefCell<Option<Box<dyn Fn(Change)>>>,
     free: Cell<bool>,
@@ -75,7 +126,7 @@ impl Canvas {
     pub fn new() -> Rc<Canvas> {
         let backdrop = gtk::Picture::builder().content_fit(gtk::ContentFit::Cover).can_shrink(true).build();
         let area = gtk::DrawingArea::builder().focusable(true).css_classes(["boxes"]).build();
-        area.update_property(&[gtk::accessible::Property::Label("Box canvas. Drag to draw a box, arrows move it, Delete removes it")]);
+        area.update_property(&[gtk::accessible::Property::Label("Box canvas. Drag to draw a box, Tab chooses one, arrows move it, Enter writes its caption, Delete removes it")]);
         let stack = gtk::Overlay::builder().child(&backdrop).build();
         stack.add_overlay(&area);
         stack.add_css_class("prompt");
@@ -87,7 +138,7 @@ impl Canvas {
         let readout = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["note"]).build();
         let fade = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.05);
         fade.set_value(0.7);
-        fade.set_width_request(140);
+        fade.set_width_request(110);
         fade.set_tooltip_text(Some("How strongly the picture behind the boxes shows"));
         fade.update_property(&[gtk::accessible::Property::Label("Backdrop strength")]);
         backdrop.set_opacity(0.7);
@@ -96,6 +147,19 @@ impl Canvas {
         foot.set_margin_start(12);
         foot.set_margin_end(12);
         foot.set_margin_bottom(4);
+        let move_tool = gtk::ToggleButton::builder().label("Move").active(true).tooltip_text("Drag a box to move it, or empty space to draw one (M)").build();
+        let draw_tool = gtk::ToggleButton::builder().label("Draw").group(&move_tool).tooltip_text("Always draw a new box, even on top of another (D, or hold Shift)").build();
+        let tools = gtk::Box::builder().css_classes(["linked"]).build();
+        tools.append(&move_tool);
+        tools.append(&draw_tool);
+        let table = gtk::Grid::builder().column_spacing(14).row_spacing(2).margin_top(4).margin_bottom(4).margin_start(6).margin_end(6).build();
+        for (n, (key, does)) in KEYS.iter().enumerate() {
+            table.attach(&gtk::Label::builder().label(*key).xalign(0.0).build(), 0, n as i32, 1, 1);
+            table.attach(&gtk::Label::builder().label(*does).xalign(0.0).css_classes(["note"]).build(), 1, n as i32, 1, 1);
+        }
+        let keys = gtk::MenuButton::builder().label("Keys").tooltip_text("Every key and drag that works here").popover(&gtk::Popover::builder().child(&table).build()).build();
+        foot.append(&tools);
+        foot.append(&keys);
         foot.append(&readout);
         foot.append(&gtk::Label::builder().label("Backdrop").css_classes(["field-name"]).build());
         foot.append(&fade);
@@ -110,6 +174,9 @@ impl Canvas {
             area,
             frame,
             readout,
+            move_tool,
+            draw_tool,
+            pointer: Cell::default(),
             state: RefCell::new(State { size: (1024, 1024), ..State::default() }),
             changed: RefCell::default(),
             free: Cell::new(false),
@@ -164,8 +231,16 @@ impl Canvas {
 
     /// Changes the boxes as one undoable step.
     pub fn change(&self, what: Change, f: impl FnOnce(&mut Layout)) {
+        self.change_with(what, |l, _| f(l));
+    }
+
+    /// Like `change`, for changes that also decide which box is chosen afterwards.
+    fn change_with(&self, what: Change, f: impl FnOnce(&mut Layout, &mut Option<usize>)) {
         self.remember();
-        f(&mut self.state.borrow_mut().layout);
+        {
+            let State { layout, selected, .. } = &mut *self.state.borrow_mut();
+            f(layout, selected);
+        }
         {
             let mut s = self.state.borrow_mut();
             let len = s.layout.items.len();
@@ -185,14 +260,8 @@ impl Canvas {
     /// Marks the boxes as they are now as a point Ctrl+Z returns to.
     pub fn remember(&self) {
         let mut s = self.state.borrow_mut();
-        let now = s.layout.clone();
-        if s.undo.last() != Some(&now) {
-            s.undo.push(now);
-            if s.undo.len() > 200 {
-                s.undo.remove(0);
-            }
-        }
-        s.redo.clear();
+        let now = (s.layout.clone(), s.selected);
+        s.keep(now);
     }
 
     fn step(&self, back: bool) {
@@ -200,28 +269,42 @@ impl Canvas {
             let mut s = self.state.borrow_mut();
             let State { layout, undo, redo, selected, .. } = &mut *s;
             let (from, to) = if back { (undo, redo) } else { (redo, undo) };
-            let Some(next) = from.pop() else { return };
-            to.push(std::mem::replace(layout, next));
-            *selected = selected.filter(|&n| n < layout.items.len());
+            let Some((next, chosen)) = from.pop() else { return };
+            to.push((std::mem::replace(layout, next), *selected));
+            *selected = chosen.filter(|&n| n < layout.items.len());
         }
         self.say(Change::List);
     }
 
-    fn remove_selected(&self) {
-        if let Some(n) = self.selected() {
-            self.change(Change::List, |l| drop(l.items.remove(n)));
-        }
+    /// Removes a box; whichever other box was chosen stays chosen.
+    pub fn remove(&self, n: usize) {
+        self.change_with(Change::List, |l, chosen| {
+            l.items.remove(n);
+            *chosen = chosen.filter(|&c| c != n).map(|c| c - usize::from(c > n));
+        });
+    }
+
+    /// Moves a box to another place in the order MOSS reads them, and chooses it.
+    pub fn reorder(&self, from: usize, to: usize) {
+        self.change_with(Change::List, |l, chosen| {
+            if from < l.items.len() {
+                let item = l.items.remove(from);
+                let to = to.min(l.items.len());
+                l.items.insert(to, item);
+                *chosen = Some(to);
+            }
+        });
     }
 
     fn duplicate_selected(&self) {
         let Some(n) = self.selected() else { return };
         let (w, h) = self.size();
-        self.change(Change::List, |l| {
+        self.change_with(Change::List, |l, chosen| {
             let mut copy = l.items[n].clone();
             copy.rect = copy.rect.shifted(GRID, GRID, w, h);
             l.items.insert(n + 1, copy);
+            *chosen = Some(n + 1);
         });
-        self.select(Some(n + 1));
     }
 
     fn size(&self) -> (i32, i32) {
@@ -240,9 +323,11 @@ impl Canvas {
                 )
             }
             None if s.layout.items.is_empty() => "Drag to draw a box".into(),
+            None if self.draw_tool.is_active() => "Drag anywhere to draw a box, even over another".into(),
             None => "Click a box to change it, or drag to draw another".into(),
         };
         self.readout.set_label(&text);
+        self.readout.set_tooltip_text(Some(&text));
     }
 
     fn scale(&self) -> f64 {
@@ -256,7 +341,7 @@ impl Canvas {
         }));
 
         let drag = gtk::GestureDrag::new();
-        drag.connect_drag_begin(glib::clone!(#[weak] me, move |_, x, y| me.begin(x, y)));
+        drag.connect_drag_begin(glib::clone!(#[weak] me, move |g, x, y| me.begin(x, y, g.current_event_state())));
         drag.connect_drag_update(glib::clone!(#[weak] me, move |g, dx, dy| {
             me.free.set(g.current_event_state().contains(gdk::ModifierType::ALT_MASK));
             me.drag_by(dx, dy);
@@ -265,88 +350,163 @@ impl Canvas {
         me.area.add_controller(drag);
 
         let motion = gtk::EventControllerMotion::new();
-        motion.connect_motion(glib::clone!(#[weak] me, move |_, x, y| {
-            let cursor = match me.under(x, y) {
-                Drag::New(..) => "crosshair",
-                Drag::Move(_) => "move",
-                Drag::Resize(_, e) => match (e.left, e.top, e.right, e.bottom) {
-                    (true, true, ..) | (_, _, true, true) => "nwse-resize",
-                    (_, true, true, _) | (true, _, _, true) => "nesw-resize",
-                    (true, ..) | (_, _, true, _) => "ew-resize",
-                    _ => "ns-resize",
-                },
-            };
-            me.area.set_cursor_from_name(Some(cursor));
+        motion.connect_motion(glib::clone!(#[weak] me, move |m, x, y| {
+            me.pointer.set((x, y));
+            me.show_cursor(m.current_event_state());
         }));
         me.area.add_controller(motion);
 
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(glib::clone!(#[weak] me, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, mods| me.key(key, mods)));
+        keys.connect_modifiers(glib::clone!(#[weak] me, #[upgrade_or] glib::Propagation::Proceed, move |_, mods| {
+            me.show_cursor(mods);
+            glib::Propagation::Proceed
+        }));
         me.area.add_controller(keys);
+        me.draw_tool.connect_toggled(glib::clone!(#[weak] me, move |_| {
+            me.area.grab_focus();
+            me.show_cursor(gdk::ModifierType::empty());
+            me.tell_position();
+        }));
     }
 
-    fn key(&self, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+    /// Shows what a press where the pointer is would do.
+    fn show_cursor(&self, mods: gdk::ModifierType) {
+        if self.state.borrow().drag.is_some() {
+            return;
+        }
+        let (x, y) = self.pointer.get();
+        let cursor = match self.under(x, y, mods).0 {
+            Drag::New(..) => "crosshair",
+            Drag::Move(_) => "move",
+            Drag::Resize(_, e) => match (e.left, e.top, e.right, e.bottom) {
+                (true, true, ..) | (_, _, true, true) => "nwse-resize",
+                (_, true, true, _) | (true, _, _, true) => "nesw-resize",
+                (true, ..) | (_, _, true, _) => "ew-resize",
+                _ => "ns-resize",
+            },
+        };
+        self.area.set_cursor_from_name(Some(cursor));
+    }
+
+    pub(super) fn key(&self, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        if self.state.borrow().drag.is_some() {
+            if key == gdk::Key::Escape {
+                self.cancel();
+            }
+            return glib::Propagation::Stop;
+        }
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let far = if shift { GRID } else { 1 };
         let (w, h) = self.size();
-        let nudge = |dx, dy| {
-            if let Some(n) = self.selected().filter(|&n| !self.state.borrow().layout.items[n].locked) {
-                self.change(Change::Moved, |l| l.items[n].rect = l.items[n].rect.shifted(dx, dy, w, h));
+        let movable = self.state.borrow().movable();
+        let nudge = |dx: i32, dy: i32| {
+            if let Some(n) = movable {
+                self.change(Change::Moved, |l| {
+                    let r = &mut l.items[n].rect;
+                    *r = if ctrl {
+                        Rect { x1: (r.x1 + dx).max(r.x0 + MIN_SIDE), y1: (r.y1 + dy).max(r.y0 + MIN_SIDE), ..*r }.within(w, h)
+                    } else {
+                        r.shifted(dx, dy, w, h)
+                    };
+                });
             }
         };
-        match key {
+        let edit = |f: &dyn Fn(&mut Item)| {
+            if let Some(n) = self.selected() {
+                self.change(Change::List, |l| f(&mut l.items[n]));
+            }
+        };
+        // Lower case, so Caps Lock changes nothing.
+        match key.to_lower() {
             gdk::Key::Left => nudge(-far, 0),
             gdk::Key::Right => nudge(far, 0),
             gdk::Key::Up => nudge(0, -far),
             gdk::Key::Down => nudge(0, far),
-            gdk::Key::Delete | gdk::Key::BackSpace => self.remove_selected(),
+            gdk::Key::Delete | gdk::Key::BackSpace => {
+                if let Some(n) = self.selected() {
+                    self.remove(n);
+                }
+            }
             gdk::Key::d if ctrl => self.duplicate_selected(),
-            gdk::Key::z if ctrl => self.step(true),
-            gdk::Key::Z | gdk::Key::y if ctrl => self.step(false),
+            gdk::Key::z if ctrl => self.step(!shift),
+            gdk::Key::y if ctrl => self.step(false),
+            _ if ctrl => return glib::Propagation::Proceed,
+            gdk::Key::m => self.move_tool.set_active(true),
+            gdk::Key::d => self.draw_tool.set_active(true),
+            gdk::Key::l => edit(&|i| i.locked = !i.locked),
+            gdk::Key::h => edit(&|i| i.hidden = !i.hidden),
+            gdk::Key::_1 | gdk::Key::KP_1 => edit(&|i| i.label = Label::Object),
+            gdk::Key::_2 | gdk::Key::KP_2 => edit(&|i| i.label = Label::Character),
+            gdk::Key::_3 | gdk::Key::KP_3 => edit(&|i| i.label = Label::Text),
+            gdk::Key::Return | gdk::Key::KP_Enter if self.selected().is_some() => self.say(Change::Drawn),
+            // Past the last box, or before the first, Tab leaves the canvas as usual.
+            gdk::Key::Tab if self.selected().map_or(0, |n| n + 1) < self.state.borrow().layout.items.len() => self.select(Some(self.selected().map_or(0, |n| n + 1))),
+            gdk::Key::ISO_Left_Tab if self.selected().is_some_and(|n| n > 0) => self.select(self.selected().map(|n| n - 1)),
+            gdk::Key::Escape if self.draw_tool.is_active() => self.move_tool.set_active(true),
             gdk::Key::Escape if self.selected().is_some() => self.select(None),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
     }
 
-    /// What a press at this point would do. The chosen box wins, then the topmost.
-    fn under(&self, x: f64, y: f64) -> Drag {
+    /// What a press at this point would do, and to which box. The chosen box wins, then the topmost.
+    fn under(&self, x: f64, y: f64, mods: gdk::ModifierType) -> (Drag, Option<usize>) {
         let scale = self.scale();
         let (px, py) = ((x / scale) as i32, (y / scale) as i32);
         let s = self.state.borrow();
-        let reach = (9.0 / scale).ceil() as i32;
-        if let Some(i) = s.selected.and_then(|n| s.layout.items.get(n)).filter(|i| !i.hidden && !i.locked)
-            && let Some(edges) = grab(i.rect, px, py, reach)
+        let rect = |n: usize| s.layout.items[n].rect;
+        if mods.contains(gdk::ModifierType::CONTROL_MASK)
+            && let Some(n) = s.movable()
         {
-            return Drag::Resize(i.rect, edges);
+            return (Drag::Move(rect(n)), Some(n));
         }
-        match self.hit(&s, px, py) {
-            Some(n) => Drag::Move(s.layout.items[n].rect),
-            None => Drag::New(px, py),
+        if self.draw_tool.is_active() || mods.contains(gdk::ModifierType::SHIFT_MASK) {
+            return (Drag::New(px, py), None);
+        }
+        let reach = (9.0 / scale).ceil() as i32;
+        if let Some(n) = s.movable()
+            && let Some(edges) = grab(rect(n), px, py, reach)
+        {
+            return (Drag::Resize(rect(n), edges), Some(n));
+        }
+        let stack = s.stack(px, py);
+        match s.selected.filter(|n| stack.contains(n)).or(stack.first().copied()) {
+            Some(n) => (Drag::Move(rect(n)), Some(n)),
+            None => (Drag::New(px, py), None),
         }
     }
 
-    fn hit(&self, s: &State, x: i32, y: i32) -> Option<usize> {
-        let open = |n: &usize| !s.layout.items[*n].hidden && !s.layout.items[*n].locked && s.layout.items[*n].rect.contains(x, y);
-        s.selected.filter(|n| open(n)).or_else(|| (0..s.layout.items.len()).rev().find(open))
-    }
-
-    fn begin(&self, x: f64, y: f64) {
+    pub(super) fn begin(&self, x: f64, y: f64, mods: gdk::ModifierType) {
+        // A press that only brings the keyboard back from a caption keeps the box it was for.
+        let here = self.area.has_focus();
         self.area.grab_focus();
-        self.remember();
-        let drag = self.under(x, y);
         let scale = self.scale();
-        let hit = self.hit(&self.state.borrow(), (x / scale) as i32, (y / scale) as i32);
-        self.state.borrow_mut().drag = Some(drag);
-        match drag {
-            Drag::New(..) => self.select(None),
-            Drag::Move(_) => self.select(hit),
-            Drag::Resize(..) => {}
+        let (drag, target) = self.under(x, y, mods);
+        {
+            let mut s = self.state.borrow_mut();
+            s.before = Some((s.layout.clone(), s.selected));
+            s.drag = Some(drag);
+            let again = here && target.is_some() && target == s.selected && !mods.contains(gdk::ModifierType::CONTROL_MASK);
+            s.again = again.then_some(((x / scale) as i32, (y / scale) as i32));
         }
+        self.select(target);
     }
 
-    fn drag_by(&self, dx: f64, dy: f64) {
+    /// Puts everything back as it was before the drag.
+    fn cancel(&self) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.drag = None;
+            if let Some((layout, chosen)) = s.before.take() {
+                (s.layout, s.selected) = (layout, chosen);
+            }
+        }
+        self.say(Change::List);
+    }
+
+    pub(super) fn drag_by(&self, dx: f64, dy: f64) {
         let scale = self.scale();
         let (dx, dy) = ((dx / scale) as i32, (dy / scale) as i32);
         let (w, h) = self.size();
@@ -363,7 +523,7 @@ impl Canvas {
                 }
                 Rect { x0: sx(x), y0: sy(y), x1: sx(x + dx), y1: sy(y + dy) }.within(w, h)
             }
-            Drag::Move(r) => r.shifted(sx(r.x0 + dx) - r.x0, sy(r.y0 + dy) - r.y0, w, h),
+            Drag::Move(r) => r.shifted(slide(r.x0, r.x1, dx, &xs, near, grid), slide(r.y0, r.y1, dy, &ys, near, grid), w, h),
             Drag::Resize(mut r, e) => {
                 if e.left {
                     r.x0 = sx(r.x0 + dx).min(r.x1 - MIN_SIDE);
@@ -395,10 +555,32 @@ impl Canvas {
         self.area.queue_draw();
     }
 
-    fn finish(&self) {
-        let drag = self.state.borrow_mut().drag.take();
-        let drew = matches!(drag, Some(Drag::New(..))) && self.selected().is_some();
-        self.say(if drew { Change::Drawn } else { Change::Moved });
+    pub(super) fn finish(&self) {
+        let (drew, moved, below) = {
+            let mut s = self.state.borrow_mut();
+            // A cancelled drag has nothing left to finish.
+            let Some(drag) = s.drag.take() else { return };
+            let moved = s.before.take().filter(|b| b.0 != s.layout);
+            let again = s.again.take().filter(|_| moved.is_none());
+            let below = again.and_then(|(x, y)| {
+                let stack = s.stack(x, y);
+                let at = stack.iter().position(|&n| Some(n) == s.selected)?;
+                Some(stack[(at + 1) % stack.len()])
+            });
+            let changed = moved.is_some();
+            if let Some(b) = moved {
+                s.keep(b);
+            }
+            (matches!(drag, Drag::New(..)) && s.selected.is_some(), changed, below)
+        };
+        if drew {
+            self.say(Change::Drawn);
+        } else if moved {
+            self.say(Change::Moved);
+        } else if below.is_some() {
+            self.select(below);
+        }
+        self.area.queue_draw();
     }
 
     /// Lines worth snapping to: the canvas edges and middle, and every other box's edges.
@@ -415,39 +597,28 @@ impl Canvas {
         (xs, ys)
     }
 
-    fn draw(&self, area: &gtk::DrawingArea, cr: &Context) -> Result<(), gtk::cairo::Error> {
+    pub(super) fn draw(&self, area: &gtk::DrawingArea, cr: &Context) -> Result<(), gtk::cairo::Error> {
         let scale = self.scale();
         let s = self.state.borrow();
-        for (n, item) in s.layout.items.iter().enumerate().filter(|(_, i)| !i.hidden) {
-            let chosen = s.selected == Some(n);
+        let shown = |n: &usize| s.layout.items.get(*n).is_some_and(|i| !i.hidden);
+        // The chosen box goes on top, so its name and handles are never covered.
+        let others = (0..s.layout.items.len()).filter(|n| Some(*n) != s.selected);
+        for n in others.chain(s.selected).filter(shown) {
+            let (item, chosen) = (&s.layout.items[n], s.selected == Some(n));
             let (r, g, b) = colour(n);
             let (x, y) = (item.rect.x0 as f64 * scale, item.rect.y0 as f64 * scale);
             let (w, h) = (item.rect.width() as f64 * scale, item.rect.height() as f64 * scale);
             cr.rectangle(x, y, w, h);
-            cr.set_source_rgba(r, g, b, if chosen { 0.3 } else { 0.16 });
+            cr.set_source_rgba(r, g, b, if chosen { 0.22 } else { 0.1 });
             cr.fill()?;
+            shade(cr, (x, y, w, h), (r, g, b), if chosen { 0.65 } else { 0.45 })?;
             cr.rectangle(x + 1.0, y + 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0));
             cr.set_source_rgb(r, g, b);
             cr.set_line_width(if chosen { 3.0 } else { 2.0 });
             cr.set_dash(if item.locked { &[6.0, 4.0] } else { &[] }, 0.0);
             cr.stroke()?;
             cr.set_dash(&[], 0.0);
-
-            let words = if item.text.is_empty() { &item.caption } else { &item.text };
-            if !words.is_empty() && w > 40.0 && h > 24.0 {
-                let text = area.create_pango_layout(Some(words));
-                text.set_width(((w - 12.0) * gtk::pango::SCALE as f64) as i32);
-                text.set_height(((h - 8.0) * gtk::pango::SCALE as f64) as i32);
-                text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                text.set_wrap(gtk::pango::WrapMode::WordChar);
-                let (tw, th) = text.pixel_size();
-                cr.rectangle(x + 2.0, y + 2.0, tw as f64 + 10.0, th as f64 + 4.0);
-                cr.set_source_rgba(0.12, 0.12, 0.12, 0.72);
-                cr.fill()?;
-                cr.move_to(x + 7.0, y + 4.0);
-                cr.set_source_rgb(0.96, 0.96, 0.96);
-                pangocairo::functions::show_layout(cr, &text);
-            }
+            name_box(area, cr, n, item, (x, y, w, h))?;
             if chosen && !item.locked {
                 for (hx, hy) in [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)] {
                     cr.rectangle(x + w * hx - 4.5, y + h * hy - 4.5, 9.0, 9.0);
@@ -459,8 +630,80 @@ impl Canvas {
                 }
             }
         }
+        // While dragging, a line shows what each edge lines up with.
+        if s.drag.is_some()
+            && !self.free.get()
+            && let Some(r) = s.selected.and_then(|n| s.layout.items.get(n)).map(|i| i.rect)
+        {
+            let (xs, ys) = self.guides();
+            let (w, h) = (s.size.0 as f64 * scale, s.size.1 as f64 * scale);
+            for x in [r.x0, r.x1].into_iter().filter(|x| xs.contains(x)) {
+                cr.move_to(x as f64 * scale, 0.0);
+                cr.line_to(x as f64 * scale, h);
+            }
+            for y in [r.y0, r.y1].into_iter().filter(|y| ys.contains(y)) {
+                cr.move_to(0.0, y as f64 * scale);
+                cr.line_to(w, y as f64 * scale);
+            }
+            cr.set_source_rgba(0.96, 0.96, 0.96, 0.7);
+            cr.set_line_width(1.0);
+            cr.stroke()?;
+        }
         Ok(())
     }
+}
+
+/// Colour that is strongest at a box's edges and fades inwards, so nested boxes stay easy to tell apart.
+fn shade(cr: &Context, (x, y, w, h): (f64, f64, f64, f64), (r, g, b): (f64, f64, f64), strength: f64) -> Result<(), gtk::cairo::Error> {
+    let d = 16f64.min(w / 2.0).min(h / 2.0);
+    let outer = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+    let inner = [(x + d, y + d), (x + w - d, y + d), (x + w - d, y + h - d), (x + d, y + h - d)];
+    let inwards = [(0.0, d), (-d, 0.0), (0.0, -d), (d, 0.0)];
+    for (n, (dx, dy)) in inwards.into_iter().enumerate() {
+        let (from, to) = (outer[n], (n + 1) % 4);
+        let fade = LinearGradient::new(from.0, from.1, from.0 + dx, from.1 + dy);
+        fade.add_color_stop_rgba(0.0, r, g, b, strength);
+        fade.add_color_stop_rgba(1.0, r, g, b, 0.0);
+        cr.move_to(from.0, from.1);
+        for p in [outer[to], inner[to], inner[n]] {
+            cr.line_to(p.0, p.1);
+        }
+        cr.close_path();
+        cr.set_source(&fade)?;
+        cr.fill()?;
+    }
+    Ok(())
+}
+
+/// The box's number, type and words, along the inside of its top edge, or its left edge if it is narrow.
+fn name_box(area: &gtk::DrawingArea, cr: &Context, n: usize, item: &Item, (x, y, w, h): (f64, f64, f64, f64)) -> Result<(), gtk::cairo::Error> {
+    let words = if item.label == Label::Text && !item.text.is_empty() { &item.text } else { &item.caption };
+    let text = area.create_pango_layout(None);
+    text.set_markup(&format!("<b>{} {}</b>  {}", n + 1, item.label.title(), glib::markup_escape_text(words)));
+    text.set_single_paragraph_mode(true);
+    text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let thick = text.pixel_size().1 as f64 + 2.0;
+    let level = w >= 80.0 || w >= h;
+    let (long, across) = if level { (w, h) } else { (h, w) };
+    if long < 30.0 || across < thick + 6.0 {
+        return Ok(());
+    }
+    cr.save()?;
+    if level {
+        cr.translate(x + 2.0, y + 2.0);
+    } else {
+        cr.translate(x + 2.0, y + h - 2.0);
+        cr.rotate(-std::f64::consts::FRAC_PI_2);
+    }
+    let (r, g, b) = colour(n);
+    cr.rectangle(0.0, 0.0, long - 4.0, thick);
+    cr.set_source_rgba(r, g, b, 0.92);
+    cr.fill()?;
+    text.set_width(((long - 14.0) * gtk::pango::SCALE as f64) as i32);
+    cr.move_to(5.0, 1.0);
+    cr.set_source_rgb(0.08, 0.08, 0.08);
+    pangocairo::functions::show_layout(cr, &text);
+    cr.restore()
 }
 
 /// Which edges a press this close to a box takes hold of.
@@ -476,6 +719,12 @@ fn grab(r: Rect, x: i32, y: i32, reach: i32) -> Option<Edges> {
         bottom: near(y, r.y1) && y > r.y0,
     };
     (e.left || e.right || e.top || e.bottom).then_some(e)
+}
+
+/// How far a box goes when dragged by `d`: either of its edges can catch on a guide.
+fn slide(lo: i32, hi: i32, d: i32, guides: &[i32], near: i32, grid: i32) -> i32 {
+    let (a, b) = (snap(lo + d, guides, near, grid), snap(hi + d, guides, near, grid));
+    if !guides.contains(&a) && guides.contains(&b) { b - hi } else { a - lo }
 }
 
 /// The nearest guide if one is close, else the nearest grid line.

@@ -21,15 +21,22 @@ impl App {
             app.edit(|r| r.layout = layout);
             match c {
                 Change::Moved => {}
-                Change::Selected => app.mark_box(),
+                Change::Selected => {
+                    app.mark_box();
+                    if let Some(row) = app.chosen_row()
+                        && let Some(view) = row.ancestor(gtk::Viewport::static_type()).and_downcast::<gtk::Viewport>()
+                    {
+                        view.scroll_to(&row, None);
+                    }
+                }
                 Change::List => app.fill_boxes(),
                 Change::Drawn => {
                     app.fill_boxes();
-                    // A new box wants its caption next.
-                    if let Some(row) = app.canvas.selected().and_then(|n| app.bench.boxes.row_at_index(n as i32)) {
-                        row.child_focus(gtk::DirectionType::TabForward);
-                        if let Some(entry) = find_entry(row.upcast_ref()) {
-                            entry.grab_focus();
+                    let field = app.chosen_row().and_then(|row| find(row.upcast_ref(), &|w| w.is::<gtk::Entry>() || w.is::<gtk::TextView>()));
+                    if let Some(field) = field {
+                        field.grab_focus();
+                        if let Some(entry) = field.downcast_ref::<gtk::Entry>() {
+                            entry.set_position(-1);
                         }
                     }
                 }
@@ -53,6 +60,10 @@ impl App {
         add("boxes-clear", |app| app.canvas.change(Change::List, |l| l.items.clear()));
     }
 
+    fn chosen_row(&self) -> Option<gtk::ListBoxRow> {
+        self.canvas.selected().and_then(|n| self.bench.boxes.row_at_index(n as i32))
+    }
+
     fn mark_box(&self) {
         let chosen = self.canvas.selected();
         let mut n = 0;
@@ -70,6 +81,11 @@ impl App {
 
     pub(super) fn fill_boxes(self: &Rc<Self>) {
         let list = &self.bench.boxes;
+        // GTK gives the keyboard of a removed row to the first one, which would choose that box.
+        let held = GtkWindowExt::focus(&self.window).is_some_and(|f| f.is_ancestor(list));
+        if held {
+            GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
+        }
         list.remove_all();
         if self.mode() == Mode::Moss {
             for n in 0..self.canvas.layout().items.len() {
@@ -78,18 +94,29 @@ impl App {
         }
         list.set_visible(list.row_at_index(0).is_some());
         self.mark_box();
+        if held {
+            match self.chosen_row().and_then(|row| find(row.upcast_ref(), &|w| w.is::<gtk::DropDown>())) {
+                Some(kind) => kind.grab_focus(),
+                None => self.canvas.area.grab_focus(),
+            };
+        }
     }
 
     fn box_row(self: &Rc<Self>, n: usize) -> gtk::ListBoxRow {
         let item = self.canvas.layout().items[n].clone();
-        let swatch = gtk::DrawingArea::builder().content_width(8).content_height(20).valign(gtk::Align::Center).tooltip_text("Drag to change the order").cursor(&gdk::Cursor::from_name("grab", None).unwrap()).build();
-        swatch.set_draw_func(move |_, cr, w, h| {
+        let swatch = gtk::DrawingArea::builder().content_width(16).content_height(20).valign(gtk::Align::Center).tooltip_text("Drag to change the order").cursor(&gdk::Cursor::from_name("grab", None).unwrap()).build();
+        swatch.set_draw_func(move |area, cr, w, h| {
             let (r, g, b) = colour(n);
             cr.set_source_rgb(r, g, b);
             let _ = cr.paint();
-            let _ = (w, h);
+            // The same number the canvas shows.
+            let number = area.create_pango_layout(Some(&(n + 1).to_string()));
+            let (tw, th) = number.pixel_size();
+            cr.move_to((w - tw) as f64 / 2.0, (h - th) as f64 / 2.0);
+            cr.set_source_rgb(0.08, 0.08, 0.08);
+            pangocairo::functions::show_layout(cr, &number);
         });
-        let kind = gtk::DropDown::from_strings(&["Object", "Person", "Text"]);
+        let kind = gtk::DropDown::from_strings(&Label::ALL.map(Label::title));
         kind.set_selected(Label::ALL.iter().position(|l| *l == item.label).unwrap_or(0) as u32);
         kind.update_property(&[gtk::accessible::Property::Label("What is in this box")]);
         let hide = gtk::ToggleButton::builder().icon_name("view-conceal-symbolic").tooltip_text("Leave this box out").active(item.hidden).css_classes(["quiet"]).build();
@@ -124,6 +151,19 @@ impl App {
         inside.append(&top);
         inside.append(&details);
 
+        // Enter or Esc goes back to the canvas, ready for the next box.
+        caption.connect_activate(glib::clone!(#[strong(rename_to = app)] self, move |_| {
+            app.canvas.area.grab_focus();
+        }));
+        let back = gtk::EventControllerKey::new();
+        back.connect_key_pressed(glib::clone!(#[strong(rename_to = app)] self, move |_, key, _, _| {
+            if key == gdk::Key::Escape && app.canvas.area.is_mapped() {
+                app.canvas.area.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }));
+        inside.add_controller(back);
         caption.connect_changed(glib::clone!(#[strong(rename_to = app)] self, move |e| app.canvas.write(n, |i| i.caption = e.text().into())));
         kind.connect_selected_notify(glib::clone!(#[strong(rename_to = app)] self, move |d| {
             let label = Label::ALL[d.selected() as usize];
@@ -132,7 +172,7 @@ impl App {
         hide.connect_toggled(glib::clone!(#[strong(rename_to = app)] self, move |b| app.canvas.change(Change::Moved, |l| l.items[n].hidden = b.is_active())));
         lock.connect_toggled(glib::clone!(#[strong(rename_to = app)] self, move |b| app.canvas.change(Change::Moved, |l| l.items[n].locked = b.is_active())));
         remove.connect_clicked(glib::clone!(#[strong(rename_to = app)] self, move |_| {
-            app.later(move |app| app.canvas.change(Change::List, |l| drop(l.items.remove(n))));
+            app.later(move |app| app.canvas.remove(n));
         }));
         let focus = gtk::EventControllerFocus::new();
         focus.connect_enter(glib::clone!(#[strong(rename_to = app)] self, move |_| app.canvas.select(Some(n))));
@@ -146,12 +186,7 @@ impl App {
         let drop = gtk::DropTarget::new(glib::Type::U32, gdk::DragAction::MOVE);
         drop.connect_drop(glib::clone!(#[strong(rename_to = app)] self, move |_, v, _, _| {
             let Ok(from) = v.get::<u32>() else { return false };
-            app.later(move |app| app.canvas.change(Change::List, |l| {
-                if (from as usize) < l.items.len() {
-                    let item = l.items.remove(from as usize);
-                    l.items.insert(n.min(l.items.len()), item);
-                }
-            }));
+            app.later(move |app| app.canvas.reorder(from as usize, n));
             true
         }));
         row.add_controller(drop);
@@ -248,14 +283,15 @@ impl App {
     }
 }
 
-fn find_entry(w: &gtk::Widget) -> Option<gtk::Entry> {
-    if let Some(e) = w.downcast_ref::<gtk::Entry>() {
-        return Some(e.clone());
+/// The first widget inside `w` that fits.
+pub(super) fn find(w: &gtk::Widget, fits: &dyn Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+    if fits(w) {
+        return Some(w.clone());
     }
     let mut child = w.first_child();
     while let Some(c) = child {
-        if let Some(e) = find_entry(&c) {
-            return Some(e);
+        if let Some(found) = find(&c, fits) {
+            return Some(found);
         }
         child = c.next_sibling();
     }

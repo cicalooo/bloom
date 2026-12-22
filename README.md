@@ -56,9 +56,24 @@ Drop an image to edit it, start from it, trace boxes over it, or reuse its setti
 | Ctrl+1, 2, 3 | Krea 2, MOSS, Edit |
 | Ctrl+V | Use a copied image, outside text and number fields |
 | Left, Right, Delete | Browse and trash results |
-| Arrows, Shift+arrows | Nudge a box by 1 or 16 px |
-| Alt while dragging a box | Ignore snapping |
-| Ctrl+D, Ctrl+Z, Ctrl+Shift+Z | Duplicate a box, undo, redo |
+
+On the MOSS box canvas (the Keys button there shows the same list):
+
+| Key | Does |
+| --- | --- |
+| M | Move boxes, and draw on empty space |
+| D | Draw, even on top of other boxes |
+| Shift+drag | Draw over a box just this once |
+| Ctrl+drag | Move the chosen box from anywhere |
+| Alt+drag | Ignore snapping |
+| Click again | Choose the box underneath |
+| Tab, Shift+Tab | Next box, previous box |
+| Enter | Write the caption; Enter again to come back |
+| 1, 2, 3 | Object, Person, Text |
+| Arrows, Ctrl+arrows | Move, resize by 1 px; with Shift by 16 |
+| L, H, Delete | Lock, leave out, remove |
+| Ctrl+D, Ctrl+Z, Ctrl+Shift+Z | Duplicate, undo, redo |
+| Esc | Cancel a drag, stop drawing, let go of the box |
 
 ## Tests
 

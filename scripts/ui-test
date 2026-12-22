@@ -3,6 +3,7 @@
 set -e
 cd "$(dirname "$0")/.."
 bin=$(cargo test --lib --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
+[ -n "$bin" ] || { echo "The tests do not compile. See: cargo test --lib --no-run"; exit 1; }
 tmp=$(mktemp -d)
 log=$tmp/log
 trap 'rm -rf "$tmp"' EXIT

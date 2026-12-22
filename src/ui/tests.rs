@@ -1,7 +1,7 @@
 //! The real window on a real compositor, checked by structure rather than by eye.
 //! Run with: scripts/ui-test
 use super::*;
-use crate::layout::{Item, Rect};
+use crate::layout::{Item, Label, Rect};
 
 fn settle(ms: u64) {
     let until = std::time::Instant::now() + Duration::from_millis(ms);
@@ -309,6 +309,127 @@ fn the_whole_window() {
     app.bench.flip.emit_clicked();
     let r = app.draft();
     assert_eq!((r.width, r.height, app.canvas.layout()), (720, 1280, r.layout));
+
+    // Changing a box's type keeps that box chosen, and the keyboard on it.
+    let kept = app.canvas.layout();
+    let rect = |n: i32| Rect { x0: 64 * n, y0: 64 * n, x1: 64 * n + 320, y1: 64 * n + 320 };
+    app.canvas.change(canvas::Change::List, |l| l.items = (0..3).map(|n| Item { caption: format!("box {n}"), rect: rect(n), ..Item::default() }).collect());
+    app.canvas.select(Some(2));
+    settle(100);
+    let row = |n: i32| app.bench.boxes.row_at_index(n).unwrap();
+    let kind_of = |n: i32| {
+        let mut found = None;
+        every(row(n).upcast_ref(), &mut |w| found = found.take().or(w.downcast_ref::<gtk::DropDown>().cloned()));
+        found.unwrap()
+    };
+    for (to, label) in [(2, Label::Text), (1, Label::Character), (0, Label::Object)] {
+        kind_of(2).grab_focus();
+        kind_of(2).set_selected(to);
+        settle(300);
+        assert_eq!((app.canvas.selected(), app.canvas.layout().items[2].label), (Some(2), label));
+        assert!(row(2).child().unwrap().has_css_class("chosen") && !row(0).child().unwrap().has_css_class("chosen"));
+        assert!(gtk::prelude::GtkWindowExt::focus(&app.window).is_some_and(|f| f.is_ancestor(&row(2))), "the keyboard left the box");
+    }
+    // The same goes for removing and reordering boxes from the list.
+    app.canvas.remove(0);
+    assert_eq!((app.canvas.selected(), app.canvas.layout().items[1].caption.as_str()), (Some(1), "box 2"));
+    app.canvas.reorder(1, 0);
+    assert_eq!((app.canvas.selected(), app.canvas.layout().items[0].caption.as_str()), (Some(0), "box 2"));
+
+    // Drags: move, draw over, move from anywhere, cancel, and reach the box underneath.
+    let (none, ctrl, shift) = (gdk::ModifierType::empty(), gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::SHIFT_MASK);
+    let c = &app.canvas;
+    let start = |chosen| {
+        c.change(canvas::Change::List, |l| l.items = (0..3).map(|n| Item { rect: rect(n), ..Item::default() }).collect());
+        c.select(chosen);
+        c.area.grab_focus();
+        settle(50);
+    };
+    let scale = c.area.width() as f64 / 720.0;
+    let press = |x: i32, y: i32, mods| c.begin(x as f64 * scale + 0.1, y as f64 * scale + 0.1, mods);
+    let drag = |from: (i32, i32), by: (i32, i32), mods| {
+        press(from.0, from.1, mods);
+        c.drag_by(by.0 as f64 * scale + 0.1, by.1 as f64 * scale + 0.1);
+        c.finish();
+        settle(50);
+    };
+    let count = || c.layout().items.len();
+    start(None);
+    drag((30, 30), (160, 0), none);
+    assert_eq!((count(), c.selected(), c.layout().items[0].rect.x0), (3, Some(0), 160));
+    c.key(gdk::Key::z, ctrl);
+    assert_eq!((c.layout().items[0].rect, c.selected()), (rect(0), None), "undo brings back the box and the choice");
+    drag((150, 150), (160, 160), shift);
+    assert_eq!((count(), c.selected(), app.typing()), (4, Some(3), true), "Shift draws over a box, then asks for its caption");
+    let field = boxes::find(row(3).upcast_ref(), &|w| w.is::<gtk::Entry>()).and_downcast::<gtk::Entry>().unwrap();
+    field.emit_activate();
+    assert!(c.area.has_focus(), "Enter goes back to the canvas");
+    c.key(gdk::Key::D, gdk::ModifierType::LOCK_MASK);
+    drag((150, 150), (200, 200), none);
+    assert_eq!((count(), c.draw_tool.is_active()), (5, true), "Draw stays on for the next box");
+    c.key(gdk::Key::Escape, none);
+    assert_eq!((c.draw_tool.is_active(), c.selected()), (false, Some(4)));
+
+    start(Some(0));
+    drag((600, 1000), (0, 320), ctrl);
+    assert_eq!((count(), c.layout().items[0].rect.y0), (3, 320), "Ctrl moves the chosen box from anywhere");
+    start(None);
+    press(30, 30, none);
+    c.drag_by(90.0, 90.0);
+    assert_ne!(c.layout().items[0].rect, rect(0));
+    c.key(gdk::Key::Escape, none);
+    c.finish();
+    assert_eq!((c.layout().items[0].rect, c.selected()), (rect(0), None), "Esc cancels a drag");
+    let picked: Vec<_> = (0..4).map(|_| { drag((200, 200), (0, 0), none); c.selected().unwrap() }).collect();
+    assert_eq!(picked, [2, 1, 0, 2], "clicking again reaches the box underneath");
+
+    // Keys.
+    start(None);
+    let tabs: Vec<_> = (0..4).map(|_| (c.key(gdk::Key::Tab, none) == glib::Propagation::Stop, c.selected().unwrap())).collect();
+    assert_eq!(tabs, [(true, 0), (true, 1), (true, 2), (false, 2)], "Tab goes through the boxes, then on");
+    c.key(gdk::Key::ISO_Left_Tab, shift);
+    c.key(gdk::Key::_3, none);
+    c.key(gdk::Key::Right, ctrl | shift);
+    c.key(gdk::Key::Down, none);
+    c.key(gdk::Key::l, none);
+    c.key(gdk::Key::Down, shift);
+    let i = c.layout().items[1].clone();
+    assert_eq!((i.label, i.locked, i.rect), (Label::Text, true, Rect { y0: 65, y1: 385, x1: 400, ..rect(1) }));
+    c.key(gdk::Key::h, none);
+    assert!(c.layout().items[1].hidden);
+    c.key(gdk::Key::Return, none);
+    settle(50);
+    assert!(gtk::prelude::GtkWindowExt::focus(&app.window).is_some_and(|f| f.is::<gtk::TextView>() && f.is_ancestor(&row(1))), "Enter opens the words of a text box");
+    c.area.grab_focus();
+    c.key(gdk::Key::Delete, none);
+    assert_eq!((count(), c.selected()), (2, None));
+    // With nothing focused, the window passes keys on to the canvas.
+    gtk::prelude::GtkWindowExt::set_focus(&app.window, gtk::Widget::NONE);
+    for k in app.window.observe_controllers().iter::<glib::Object>().filter_map(|k| k.ok()?.downcast::<gtk::EventControllerKey>().ok()) {
+        if k.propagation_phase() == gtk::PropagationPhase::Bubble && !c.draw_tool.is_active() {
+            k.emit_by_name::<bool>("key-pressed", &[&glib::translate::IntoGlib::into_glib(gdk::Key::d), &0u32, &none]);
+        }
+    }
+    assert!(c.draw_tool.is_active());
+    c.key(gdk::Key::m, none);
+
+    // Boxes are shaded inwards from their edges, and named along the inside: the top, or the left if narrow.
+    c.change(canvas::Change::List, |l| l.items = [Rect { x0: 64, y0: 64, x1: 384, y1: 384 }, Rect { x0: 500, y0: 64, x1: 564, y1: 664 }].map(|rect| Item { rect, caption: "a <b> & c".into(), ..Item::default() }).into());
+    c.select(None);
+    let mut surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, c.area.width(), c.area.height()).unwrap();
+    c.draw(&c.area, &gtk::cairo::Context::new(&surface).unwrap()).unwrap();
+    let stride = surface.stride() as usize;
+    let pixels = surface.data().unwrap();
+    let alpha = |x: f64, y: f64| pixels[y as usize * stride + x as usize * 4 + 3];
+    let (left, top, right, bottom) = (64.0 * scale, 64.0 * scale, 384.0 * scale, 384.0 * scale);
+    let (inside, edge, name) = (alpha((left + right) / 2.0, (top + bottom) / 2.0), alpha((left + right) / 2.0, bottom - 5.0), alpha(right - 6.0, top + 7.0));
+    assert!(inside > 0 && edge > inside * 2 && name > 220, "inside {inside}, edge {edge}, name {name}");
+    let (narrow, beside) = (alpha(500.0 * scale + 6.0, 364.0 * scale), alpha(564.0 * scale - 8.0, 364.0 * scale));
+    assert!(narrow > 220 && beside < 160, "name {narrow}, beside it {beside}");
+    drop(pixels);
+    let need = c.root.measure(gtk::Orientation::Horizontal, -1).0;
+    assert!(need <= 640, "the canvas tools need {need} px");
+    c.change(canvas::Change::List, |l| *l = kept);
 
     // Unchosen boxes take one line; the chosen one opens.
     app.canvas.select(Some(0));
