@@ -1,6 +1,8 @@
 //! The controls on the left. This file only builds them; `mod.rs` gives them meaning.
 use super::flower::Flower;
+use crate::library::Folder;
 use crate::recipe::{EditLora, Mode, PLACEMENTS, speeds};
+use crate::styles::STYLES;
 use gtk::prelude::*;
 use gtk::{glib, pango};
 
@@ -21,7 +23,7 @@ pub const AREAS: [(&str, f64); 5] = [("0.5 MP", 0.5), ("1 MP", 1.0), ("1.5 MP", 
 pub const SAMPLERS: [&str; 6] = ["euler", "er_sde", "euler_ancestral", "dpmpp_2m", "res_multistep", "uni_pc"];
 pub const SCHEDULERS: [&str; 5] = ["simple", "normal", "beta", "sgm_uniform", "karras"];
 
-/// An image well: click to choose a file, drop or paste to fill.
+/// A small image well: click to choose a file, drop or paste to fill.
 #[derive(Clone)]
 pub struct Slot {
     pub root: gtk::Box,
@@ -32,21 +34,22 @@ pub struct Slot {
 }
 
 impl Slot {
-    fn new(hint: &str, height: i32) -> Slot {
+    fn new(hint: &str) -> Slot {
         let picture = gtk::Picture::builder().can_shrink(true).content_fit(gtk::ContentFit::Contain).visible(false).build();
-        let label = gtk::Label::builder().label(hint).wrap(true).justify(gtk::Justification::Center).css_classes(["note"]).build();
+        let label = gtk::Label::builder().label(hint).css_classes(["note"]).build();
         let inside = gtk::Box::new(gtk::Orientation::Vertical, 0);
         inside.set_valign(gtk::Align::Fill);
         label.set_vexpand(true);
         picture.set_vexpand(true);
         inside.append(&label);
         inside.append(&picture);
-        let button = gtk::Button::builder().child(&inside).height_request(height).hexpand(true).css_classes(["slot"]).tooltip_text("Drop an image, paste one, or click to choose").build();
+        let button = gtk::Button::builder().child(&inside).hexpand(true).css_classes(["slot"]).tooltip_text("Drop an image here, click to choose one, or press Ctrl+V outside a text box").build();
         button.update_property(&[gtk::accessible::Property::Label(hint)]);
-        let clear = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Remove this image").halign(gtk::Align::End).valign(gtk::Align::Start).margin_top(6).margin_end(6).visible(false).build();
+        let clear = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Remove this image").halign(gtk::Align::End).valign(gtk::Align::Start).margin_top(3).margin_end(3).visible(false).build();
         let over = gtk::Overlay::builder().child(&button).build();
         over.add_overlay(&clear);
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // Set outright, or the picture's wish to expand would stretch the slot over any spare height.
+        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(false).build();
         root.append(&over);
         Slot { root, button, clear, picture, hint: label }
     }
@@ -56,6 +59,7 @@ impl Slot {
         self.picture.set_visible(image.is_some());
         self.hint.set_visible(image.is_none());
         self.clear.set_visible(image.is_some());
+        self.button.set_height_request(if image.is_some() { 72 } else { -1 });
         if image.is_some() {
             self.button.add_css_class("filled");
         } else {
@@ -75,6 +79,8 @@ pub struct Bench {
     pub buffers: [gtk::TextBuffer; 3],
     pub prompt_hint: gtk::Label,
     pub negative: gtk::Entry,
+    pub style_row: gtk::Box,
+    pub style: gtk::DropDown,
     pub hold_row: gtk::Box,
     pub hold: gtk::Scale,
     pub boxes_part: gtk::Box,
@@ -97,6 +103,8 @@ pub struct Bench {
     pub keep_seed: gtk::ToggleButton,
     pub count: gtk::SpinButton,
     pub model: gtk::DropDown,
+    pub text_encoder: gtk::DropDown,
+    pub vae: gtk::DropDown,
     pub step_count: gtk::SpinButton,
     pub cfg: gtk::SpinButton,
     pub sampler: gtk::DropDown,
@@ -119,7 +127,7 @@ fn name(text: &str) -> gtk::Label {
 }
 
 fn row(children: &[&dyn AsRef<gtk::Widget>]) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     for c in children {
         b.append(c.as_ref());
     }
@@ -145,21 +153,50 @@ fn line(grid: &gtk::Grid, at: i32, text: &str, control: &(impl IsA<gtk::Widget> 
 }
 
 fn grid() -> gtk::Grid {
-    gtk::Grid::builder().row_spacing(8).column_spacing(12).build()
+    gtk::Grid::builder().row_spacing(4).column_spacing(8).build()
 }
 
 fn choices(items: &[&str]) -> gtk::DropDown {
     gtk::DropDown::builder().model(&gtk::StringList::new(items)).hexpand(true).build()
 }
 
+/// A list of model files, shown without their extension.
+fn file_choice(about: &str) -> gtk::DropDown {
+    let shorten = gtk::SignalListItemFactory::new();
+    shorten.connect_setup(|_, i| {
+        let l = gtk::Label::builder().xalign(0.0).ellipsize(pango::EllipsizeMode::Middle).build();
+        i.downcast_ref::<gtk::ListItem>().unwrap().set_child(Some(&l));
+    });
+    shorten.connect_bind(|_, i| {
+        let i = i.downcast_ref::<gtk::ListItem>().unwrap();
+        let text = i.item().and_downcast::<gtk::StringObject>().map(|s| s.string()).unwrap_or_default();
+        let label = i.child().and_downcast::<gtk::Label>().unwrap();
+        label.set_label(text.trim_end_matches(".safetensors"));
+        label.set_tooltip_text(Some(&text));
+    });
+    gtk::DropDown::builder().hexpand(true).factory(&shorten).tooltip_text(about).build()
+}
+
+/// Opens one of bloom's model folders in the file manager.
+pub fn open_folder(folder: Folder) -> gtk::Button {
+    let n = Folder::ALL.iter().position(|f| *f == folder).unwrap_or(0) as i32;
+    gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .tooltip_text(format!("Open the {} folder", folder.title()))
+        .valign(gtk::Align::Center)
+        .action_name("win.folder")
+        .action_target(&n.to_variant())
+        .build()
+}
+
 impl Bench {
     pub fn new() -> Bench {
-        let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(16).css_classes(["bench-body"]).build();
+        let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(9).css_classes(["bench-body"]).build();
 
         // Edit: what to change, and with which adapter.
-        let first = Slot::new("Image to edit", 150);
-        let second = Slot::new("Second reference, if you need one", 150);
-        let slots = gtk::Box::builder().spacing(8).homogeneous(true).build();
+        let first = Slot::new("Image to edit");
+        let second = Slot::new("Second reference");
+        let slots = gtk::Box::builder().spacing(6).homogeneous(true).build();
         slots.append(&first.root);
         slots.append(&second.root);
         let adapter_row = gtk::Box::builder().css_classes(["linked"]).homogeneous(true).build();
@@ -176,7 +213,7 @@ impl Bench {
             adapters.push(b);
         }
         let adapter_note = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["note"]).build();
-        let edit_part = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let edit_part = gtk::Box::new(gtk::Orientation::Vertical, 5);
         edit_part.append(&slots);
         edit_part.append(&adapter_row);
         edit_part.append(&adapter_note);
@@ -187,21 +224,26 @@ impl Bench {
         let prompt = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
             .accepts_tab(false)
-            .left_margin(12)
-            .right_margin(12)
-            .top_margin(10)
-            .bottom_margin(10)
+            .left_margin(8)
+            .right_margin(8)
+            .top_margin(6)
+            .bottom_margin(6)
             .pixels_inside_wrap(2)
             .build();
         prompt.update_property(&[gtk::accessible::Property::Label("Prompt")]);
-        let scroll = gtk::ScrolledWindow::builder().child(&prompt).hscrollbar_policy(gtk::PolicyType::Never).min_content_height(150).max_content_height(320).propagate_natural_height(true).css_classes(["prompt"]).build();
-        let prompt_hint = gtk::Label::builder().xalign(0.0).yalign(0.0).wrap(true).margin_start(12).margin_end(12).margin_top(10).halign(gtk::Align::Start).valign(gtk::Align::Start).can_target(false).css_classes(["placeholder"]).build();
+        let scroll = gtk::ScrolledWindow::builder().child(&prompt).hscrollbar_policy(gtk::PolicyType::Never).min_content_height(88).max_content_height(260).propagate_natural_height(true).css_classes(["prompt"]).build();
+        let prompt_hint = gtk::Label::builder().xalign(0.0).yalign(0.0).wrap(true).margin_start(8).margin_end(8).margin_top(6).halign(gtk::Align::Start).valign(gtk::Align::Start).can_target(false).css_classes(["placeholder"]).build();
         let over = gtk::Overlay::builder().child(&scroll).build();
         over.add_overlay(&prompt_hint);
         let negative = gtk::Entry::builder().placeholder_text("Negative prompt, what to keep out").build();
         negative.update_property(&[gtk::accessible::Property::Label("Negative prompt")]);
-        let words = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let looks: Vec<&str> = std::iter::once("No added style").chain(STYLES.iter().map(|s| s.0)).collect();
+        let style = choices(&looks);
+        style.update_property(&[gtk::accessible::Property::Label("Style")]);
+        let style_row = row(&[&name("Style"), &style]);
+        let words = gtk::Box::new(gtk::Orientation::Vertical, 5);
         words.append(&over);
+        words.append(&style_row);
         words.append(&negative);
         body.append(&words);
 
@@ -215,7 +257,7 @@ impl Bench {
         let boxes_menu = gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("Layout file and JSON").build();
         let spacer = gtk::Box::builder().hexpand(true).build();
         let boxes = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxes-list"]).build();
-        let boxes_part = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let boxes_part = gtk::Box::new(gtk::Orientation::Vertical, 4);
         boxes_part.append(&row(&[&draw_boxes, &spacer, &boxes_menu]));
         boxes_part.append(&boxes);
         body.append(&boxes_part);
@@ -223,7 +265,7 @@ impl Bench {
         // Steps, one flower each.
         let steps = gtk::Box::builder().homogeneous(true).css_classes(["steps"]).build();
         let steps_note = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["note"]).build();
-        let steps_part = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let steps_part = gtk::Box::new(gtk::Orientation::Vertical, 1);
         steps_part.append(&steps);
         steps_part.append(&steps_note);
         body.append(&steps_part);
@@ -238,60 +280,58 @@ impl Bench {
         area.update_property(&[gtk::accessible::Property::Label("Size in megapixels")]);
         let match_source = gtk::CheckButton::with_label("Same size as the image to edit");
         let size = gtk::Label::builder().xalign(0.0).css_classes(["note"]).build();
-        let size_part = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let size_part = gtk::Box::new(gtk::Orientation::Vertical, 4);
         size_part.append(&match_source);
-        size_part.append(&row(&[&shape, &area, &flip]));
-        size_part.append(&size);
+        size_part.append(&row(&[&shape, &area, &flip, &size]));
         body.append(&size_part);
 
+        // The files behind the flowers. Picking a base model here holds it while the steps change.
+        let model = file_choice("Base model. One you pick here stays when you change steps");
+        let text_encoder = file_choice("CLIP, the text encoder");
+        let vae = file_choice("VAE");
+        let files = grid();
+        line(&files, 0, "Model", &model);
+        line(&files, 1, "CLIP", &text_encoder);
+        line(&files, 2, "VAE", &vae);
+        for (at, folder) in [Folder::Models, Folder::TextEncoders, Folder::Vae].into_iter().enumerate() {
+            files.attach(&open_folder(folder), 2, at as i32, 1, 1);
+        }
+        body.append(&files);
+
         // Start image, for text-to-image modes.
-        let start = Slot::new("Start from an image, if you like", 84);
+        let start = Slot::new("Start image, optional");
         let change = slider(0.1, 1.0, 0.05, 2, "Low keeps the start image, high moves away from it");
-        let start_part = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let start_part = gtk::Box::new(gtk::Orientation::Vertical, 4);
         start_part.append(&start.root);
         start_part.append(&row(&[&name("Change"), &change]));
         body.append(&start_part);
 
-        let loras = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let loras = gtk::Box::new(gtk::Orientation::Vertical, 3);
         let add_lora = gtk::MenuButton::builder().label("Add a LoRA").halign(gtk::Align::Start).build();
-        let lora_part = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let lora_part = gtk::Box::new(gtk::Orientation::Vertical, 4);
         lora_part.append(&loras);
-        lora_part.append(&add_lora);
+        lora_part.append(&row(&[&add_lora, &open_folder(Folder::Loras)]));
         body.append(&lora_part);
 
         let seed = gtk::Entry::builder().placeholder_text("Random").input_purpose(gtk::InputPurpose::Digits).hexpand(true).width_chars(8).build();
         let keep_seed = gtk::ToggleButton::builder().label("Keep").tooltip_text("Use this seed again instead of a new one each time").build();
         let count = gtk::SpinButton::with_range(1.0, 32.0, 1.0);
-        let g = grid();
-        line(&g, 0, "Seed", &row(&[&seed, &keep_seed]));
+        count.set_tooltip_text(Some("How many images to make"));
+        count.update_property(&[gtk::accessible::Property::Label("How many images")]);
         seed.update_property(&[gtk::accessible::Property::Label("Seed")]);
-        line(&g, 1, "Images", &count);
-        body.append(&g);
+        body.append(&row(&[&name("Seed"), &seed, &keep_seed, &name("Images"), &count]));
 
         // Everything a flower already chose, for when it should be otherwise.
-        let model = gtk::DropDown::builder().hexpand(true).build();
-        let shorten = gtk::SignalListItemFactory::new();
-        shorten.connect_setup(|_, i| {
-            let l = gtk::Label::builder().xalign(0.0).ellipsize(pango::EllipsizeMode::Middle).build();
-            i.downcast_ref::<gtk::ListItem>().unwrap().set_child(Some(&l));
-        });
-        shorten.connect_bind(|_, i| {
-            let i = i.downcast_ref::<gtk::ListItem>().unwrap();
-            let text = i.item().and_downcast::<gtk::StringObject>().map(|s| s.string()).unwrap_or_default();
-            i.child().and_downcast::<gtk::Label>().unwrap().set_label(text.trim_end_matches(".safetensors"));
-        });
-        model.set_factory(Some(&shorten));
         let step_count = gtk::SpinButton::with_range(1.0, 150.0, 1.0);
         let cfg = gtk::SpinButton::with_range(1.0, 20.0, 0.1);
         cfg.set_digits(1);
         cfg.set_tooltip_text(Some("1 turns the negative prompt off and halves the work"));
         let (sampler, scheduler) = (choices(&SAMPLERS), choices(&SCHEDULERS));
         let g = grid();
-        line(&g, 0, "Model", &model);
-        line(&g, 1, "Steps", &step_count);
-        line(&g, 2, "CFG", &cfg);
-        line(&g, 3, "Sampler", &sampler);
-        line(&g, 4, "Scheduler", &scheduler);
+        line(&g, 0, "Steps", &step_count);
+        line(&g, 1, "CFG", &cfg);
+        line(&g, 2, "Sampler", &sampler);
+        line(&g, 3, "Scheduler", &scheduler);
         let edit_more = grid();
         let hold_a = slider(0.0, 10.0, 0.1, 1, "How closely to keep the first image when there are two");
         let grounding = slider(384.0, 1536.0, 64.0, 0, "Lower follows the instruction harder, higher keeps more likeness");
@@ -305,35 +345,35 @@ impl Bench {
         line(&edit_more, 1, "Grounding", &grounding);
         line(&edit_more, 2, "Reference", &place);
         line(&edit_more, 3, "First image", &place_a);
-        let more = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).margin_top(8).build();
+        let more = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).margin_top(5).build();
         more.append(&edit_more);
         more.append(&g);
         body.append(&gtk::Expander::builder().label("Fine tuning").child(&more).build());
 
         // The main button, always in view.
-        let flower = Flower::new(30, 8);
+        let flower = Flower::new(22, 8);
         let generate_label = gtk::Label::builder().ellipsize(pango::EllipsizeMode::End).build();
-        let inside = gtk::Box::builder().spacing(10).halign(gtk::Align::Center).build();
+        let inside = gtk::Box::builder().spacing(8).halign(gtk::Align::Center).build();
         inside.append(&flower.area);
         inside.append(&generate_label);
         let generate = gtk::Button::builder().child(&inside).hexpand(true).css_classes(["generate"]).build();
         let stop = gtk::Button::builder().label("Stop").tooltip_text("Stop this image and clear the ones waiting (Esc)").visible(false).build();
         let status = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["note"]).build();
         let progress = gtk::ProgressBar::builder().visible(false).build();
-        let foot = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).css_classes(["bench-foot"]).build();
+        let foot = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(5).css_classes(["bench-foot"]).build();
         foot.append(&row(&[&generate, &stop]));
         foot.append(&progress);
         foot.append(&status);
 
         let scroll = gtk::ScrolledWindow::builder().child(&body).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
-        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).width_request(380).css_classes(["bench"]).build();
+        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).width_request(330).css_classes(["bench"]).build();
         root.append(&scroll);
         root.append(&foot);
 
         Bench {
-            root, edit_part, first, second, adapters, adapter_note, prompt, buffers, prompt_hint, negative, hold_row, hold,
+            root, edit_part, first, second, adapters, adapter_note, prompt, buffers, prompt_hint, negative, style_row, style, hold_row, hold,
             boxes_part, draw_boxes, boxes_menu, boxes, start_part, start, change, steps, steps_note, shape, area, flip,
-            match_source, size, loras, add_lora, seed, keep_seed, count, model, step_count, cfg, sampler, scheduler,
+            match_source, size, loras, add_lora, seed, keep_seed, count, model, text_encoder, vae, step_count, cfg, sampler, scheduler,
             edit_more, hold_a, grounding, place, place_a, generate, generate_label, flower, stop, status, progress,
         }
     }
@@ -345,8 +385,8 @@ impl Bench {
         }
         let mut group: Option<gtk::ToggleButton> = None;
         for (n, s) in speeds(mode).iter().enumerate() {
-            let flower = Flower::new(52, s.steps);
-            let inside = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let flower = Flower::new(34, s.steps);
+            let inside = gtk::Box::new(gtk::Orientation::Vertical, 1);
             inside.append(&flower.area);
             inside.append(&gtk::Label::new(Some(&format!("{} steps", s.steps))));
             let b = gtk::ToggleButton::builder().child(&inside).tooltip_text(s.about).build();

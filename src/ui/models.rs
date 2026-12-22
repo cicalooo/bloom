@@ -2,7 +2,7 @@
 use crate::catalogue::{File, GROUPS, Item};
 use crate::engine::{Download, Engine};
 use crate::hf;
-use crate::library::{Folder, Library};
+use crate::library::{Entry, Family, Folder, Library, LoraRole};
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 use std::cell::{Cell, RefCell};
@@ -25,6 +25,7 @@ pub struct Models {
     pub folders: gtk::Box,
     pub add_folder: gtk::Button,
     pub add_file: gtk::Button,
+    pub shelves: Vec<(Folder, gtk::Expander)>,
     account: gtk::Label,
     sign_in: gtk::Button,
     address: gtk::Entry,
@@ -41,14 +42,14 @@ fn text(s: &str, class: &str) -> gtk::Label {
 }
 
 fn part(title: &str) -> gtk::Box {
-    let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
+    let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(5).build();
     b.append(&text(title, "group-title"));
     b
 }
 
 impl Models {
     pub fn new(engine: &Arc<Engine>) -> Rc<Models> {
-        let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(32).margin_top(24).margin_bottom(48).margin_start(24).margin_end(24).build();
+        let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).margin_top(12).margin_bottom(24).margin_start(16).margin_end(16).build();
 
         let set_up = gtk::Button::builder().label("Set up ComfyUI").halign(gtk::Align::Start).css_classes(["generate"]).build();
         let setup_note = text("bloom runs its own copy of ComfyUI, about 7 GB, and leaves any other install alone.", "note");
@@ -57,11 +58,27 @@ impl Models {
         setup_part.append(&set_up);
         body.append(&setup_part);
 
+        // What is on disk, however it got there.
+        let library = part("In your library");
+        library.append(&text("Copy .safetensors files into these folders, or drop them anywhere in bloom. New ones show up within a few seconds.", "note"));
+        let mut shelves = vec![];
+        for folder in Folder::ALL {
+            let shelf = gtk::Expander::builder().hexpand(true).expanded(true).build();
+            let line = gtk::Box::builder().spacing(8).build();
+            let open = super::bench::open_folder(folder);
+            open.set_valign(gtk::Align::Start);
+            line.append(&shelf);
+            line.append(&open);
+            library.append(&line);
+            shelves.push((folder, shelf));
+        }
+        body.append(&library);
+
         let mut rows = vec![];
         for group in GROUPS {
             let g = part(group.title);
             for item in group.items {
-                let words = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).hexpand(true).build();
+                let words = gtk::Box::builder().orientation(gtk::Orientation::Vertical).hexpand(true).build();
                 words.append(&text(item.title, "row-title"));
                 words.append(&text(item.about, "note"));
                 let bar = gtk::ProgressBar::builder().visible(false).margin_top(4).build();
@@ -99,7 +116,7 @@ impl Models {
         body.append(&hub);
 
         let local = part("On this computer");
-        local.append(&text("Drop a .safetensors file anywhere in bloom to add it. You can also read models from a folder another ComfyUI uses, without copying them.", "note"));
+        local.append(&text("bloom can also read models from a folder another ComfyUI uses, without copying them.", "note"));
         let folders = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).build();
         local.append(&folders);
         let (add_file, add_folder) = (gtk::Button::with_label("Add a file"), gtk::Button::with_label("Read from a folder"));
@@ -111,12 +128,12 @@ impl Models {
 
         // A readable column rather than rows stretched across the window.
         let column = gtk::Box::builder().halign(gtk::Align::Center).build();
-        body.set_width_request(680);
+        body.set_width_request(640);
         column.append(&body);
         let root = gtk::ScrolledWindow::builder().child(&column).hscrollbar_policy(gtk::PolicyType::Never).build();
 
         let me = Rc::new(Models {
-            root, set_up, setup_note, setup_part, folders, add_folder, add_file, account, sign_in, address, found,
+            root, set_up, setup_note, setup_part, folders, add_folder, add_file, shelves, account, sign_in, address, found,
             rows: RefCell::new(rows),
             missing: RefCell::default(),
             active: RefCell::default(),
@@ -196,6 +213,28 @@ impl Models {
                 _ => hf::size(left),
             });
             row.state.set_tooltip_text(failed.as_deref());
+        }
+    }
+
+    /// Lists every model file bloom can see, and says which it can use.
+    pub fn show_library(&self, lib: &Library) {
+        for (folder, shelf) in &self.shelves {
+            let files: Vec<&Entry> = lib.entries.iter().filter(|e| e.folder == *folder).collect();
+            shelf.set_label(Some(&match files.len() {
+                0 => format!("No {} yet", folder.title()),
+                1 => format!("1 file in {}", folder.title()),
+                n => format!("{n} files in {}", folder.title()),
+            }));
+            let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).margin_start(14).build();
+            for e in files {
+                let name = gtk::Label::builder().label(e.title()).xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::Middle).tooltip_text(e.path.display().to_string()).build();
+                let line = gtk::Box::builder().spacing(12).build();
+                line.append(&name);
+                line.append(&gtk::Label::builder().label(use_of(e)).css_classes(["note"]).build());
+                line.append(&gtk::Label::builder().label(hf::size(e.bytes)).width_chars(8).xalign(1.0).css_classes(["note"]).build());
+                list.append(&line);
+            }
+            shelf.set_child(Some(&list));
         }
     }
 
@@ -318,6 +357,18 @@ impl Models {
             row.append(&drop);
             self.folders.append(&row);
         }
+    }
+}
+
+fn use_of(e: &Entry) -> &'static str {
+    match (e.folder, e.role, e.family) {
+        (Folder::TextEncoders | Folder::Vae, ..) => "",
+        (Folder::Loras, LoraRole::Speed, _) => "Step adapter",
+        (Folder::Loras, LoraRole::Edit, _) => "Edit adapter",
+        (_, _, Family::Krea) => "Krea 2",
+        (_, _, Family::Moss) => "MOSS",
+        (Folder::Loras, _, Family::Other) => "May not fit",
+        (_, _, Family::Other) => "Not Krea 2 or MOSS",
     }
 }
 

@@ -58,10 +58,10 @@ impl App {
         let mut n = 0;
         while let Some(row) = self.bench.boxes.row_at_index(n) {
             if let Some(inside) = row.child() {
-                if chosen == Some(n as usize) {
-                    inside.add_css_class("chosen");
-                } else {
-                    inside.remove_css_class("chosen");
+                let on = chosen == Some(n as usize);
+                if on { inside.add_css_class("chosen") } else { inside.remove_css_class("chosen") }
+                if let Some(details) = inside.last_child() {
+                    details.set_visible(on);
                 }
             }
             n += 1;
@@ -82,7 +82,7 @@ impl App {
 
     fn box_row(self: &Rc<Self>, n: usize) -> gtk::ListBoxRow {
         let item = self.canvas.layout().items[n].clone();
-        let swatch = gtk::DrawingArea::builder().content_width(18).content_height(18).valign(gtk::Align::Center).tooltip_text("Drag to change the order").cursor(&gdk::Cursor::from_name("grab", None).unwrap()).build();
+        let swatch = gtk::DrawingArea::builder().content_width(8).content_height(20).valign(gtk::Align::Center).tooltip_text("Drag to change the order").cursor(&gdk::Cursor::from_name("grab", None).unwrap()).build();
         swatch.set_draw_func(move |_, cr, w, h| {
             let (r, g, b) = colour(n);
             cr.set_source_rgb(r, g, b);
@@ -95,21 +95,16 @@ impl App {
         let hide = gtk::ToggleButton::builder().icon_name("view-conceal-symbolic").tooltip_text("Leave this box out").active(item.hidden).css_classes(["quiet"]).build();
         let lock = gtk::ToggleButton::builder().icon_name("changes-prevent-symbolic").tooltip_text("Lock in place").active(item.locked).css_classes(["quiet"]).build();
         let remove = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Remove this box").css_classes(["quiet"]).build();
-        let top = gtk::Box::builder().spacing(6).build();
-        top.append(&swatch);
-        top.append(&kind);
-        top.append(&gtk::Box::builder().hexpand(true).build());
-        top.append(&hide);
-        top.append(&lock);
-        top.append(&remove);
-
-        let caption = gtk::Entry::builder().text(&item.caption).placeholder_text(if item.label == Label::Text { "How the words look" } else { "What goes here" }).build();
+        let caption = gtk::Entry::builder().hexpand(true).text(&item.caption).placeholder_text(if item.label == Label::Text { "How the words look" } else { "What goes here" }).build();
         caption.update_property(&[gtk::accessible::Property::Label("Caption")]);
-        let inside = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).css_classes(["box-row"]).build();
-        inside.append(&top);
+        // One line holds what matters; the rest shows only for the chosen box.
+        let (top, details) = (gtk::Box::builder().spacing(4).build(), gtk::Box::builder().spacing(4).margin_start(12).margin_top(2).build());
+        top.append(&swatch);
+        details.append(&kind);
+        details.append(&lock);
         if item.label == Label::Text {
             // A text view, because where the lines break is part of the layout.
-            let words = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).accepts_tab(false).height_request(34).left_margin(8).right_margin(8).top_margin(6).bottom_margin(6).build();
+            let words = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).accepts_tab(false).hexpand(true).height_request(26).left_margin(8).right_margin(8).top_margin(4).bottom_margin(4).build();
             words.update_property(&[gtk::accessible::Property::Label("Words to write")]);
             words.set_tooltip_text(Some("The words to write, with line breaks where you want them"));
             words.add_css_class("prompt");
@@ -118,9 +113,16 @@ impl App {
                 let text = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
                 app.canvas.write(n, |i| i.text = text);
             }));
-            inside.append(&words);
+            top.append(&words);
+            details.append(&caption);
+        } else {
+            top.append(&caption);
         }
-        inside.append(&caption);
+        top.append(&hide);
+        top.append(&remove);
+        let inside = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["box-row"]).build();
+        inside.append(&top);
+        inside.append(&details);
 
         caption.connect_changed(glib::clone!(#[strong(rename_to = app)] self, move |e| app.canvas.write(n, |i| i.caption = e.text().into())));
         kind.connect_selected_notify(glib::clone!(#[strong(rename_to = app)] self, move |d| {
@@ -181,7 +183,11 @@ impl App {
         let view = gtk::TextView::builder().monospace(true).wrap_mode(gtk::WrapMode::WordChar).left_margin(12).right_margin(12).top_margin(12).bottom_margin(12).css_classes(["code"]).build();
         view.update_property(&[gtk::accessible::Property::Label("Layout JSON")]);
         let note = gtk::Label::builder().xalign(0.0).wrap(true).margin_start(16).margin_end(16).margin_top(10).margin_bottom(12).css_classes(["note"]).build();
-        let good = "This is what MOSS reads. Changes here move the boxes as you type.";
+        let good = if self.draft().style.is_empty() {
+            "This is what MOSS reads. Changes here move the boxes as you type."
+        } else {
+            "MOSS reads this with your style added to the caption. Changes here move the boxes as you type."
+        };
         note.set_label(good);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build());

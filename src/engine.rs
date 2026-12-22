@@ -282,7 +282,7 @@ impl Engine {
             let dest = paths::models().join(file.folder.dirs()[0]).join(file.name());
             let tell = |done, total| me.tell(Event::Download { file: name.clone(), state: Download::Progress(done, total) });
             let end = if dest.exists() {
-                Err(anyhow!("{name} is already in your library. Rename or remove that file first"))
+                Err(anyhow!("{name} is already in that folder. If it is still being copied, wait for it. If it is damaged, remove it first"))
             } else {
                 hf::download(&me.http, &file.repo, &file.path, &dest, tell).await
             };

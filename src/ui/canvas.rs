@@ -80,9 +80,9 @@ impl Canvas {
         stack.add_overlay(&area);
         stack.add_css_class("prompt");
         let frame = gtk::AspectFrame::builder().ratio(1.0).obey_child(false).child(&stack).vexpand(true).hexpand(true).build();
-        frame.set_margin_top(16);
-        frame.set_margin_start(16);
-        frame.set_margin_end(16);
+        frame.set_margin_top(8);
+        frame.set_margin_start(8);
+        frame.set_margin_end(8);
 
         let readout = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["note"]).build();
         let fade = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.05);
@@ -93,13 +93,13 @@ impl Canvas {
         backdrop.set_opacity(0.7);
         fade.connect_value_changed(glib::clone!(#[weak] backdrop, move |s| backdrop.set_opacity(s.value())));
         let foot = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        foot.set_margin_start(20);
-        foot.set_margin_end(20);
-        foot.set_margin_bottom(8);
+        foot.set_margin_start(12);
+        foot.set_margin_end(12);
+        foot.set_margin_bottom(4);
         foot.append(&readout);
         foot.append(&gtk::Label::builder().label("Backdrop").css_classes(["field-name"]).build());
         foot.append(&fade);
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
         root.append(&frame);
         root.append(&foot);
 

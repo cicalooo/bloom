@@ -10,9 +10,10 @@ mod boxes;
 
 use crate::catalogue::{self, File};
 use crate::engine::{Download, Engine, Event, Problem, plain};
-use crate::library::{self, Family, Library};
+use crate::library::{self, Family, Folder, Library};
 use crate::paths::Settings;
 use crate::recipe::{EditLora, EditNodes, LoraUse, Mode, Recipe, Source, size_for, size_like, speeds};
+use crate::styles::{self, STYLES};
 use crate::{hf, png_meta, worker};
 use bench::{AREAS, Bench, SAMPLERS, SCHEDULERS, SHAPES, Slot};
 use canvas::Canvas;
@@ -161,17 +162,18 @@ impl App {
         header.pack_end(&gpu);
 
         // Booth: empty, an image, or the box canvas.
-        let empty = Flower::new(220, 8);
+        let empty = Flower::new(140, 8);
         let empty_note = gtk::Label::builder().wrap(true).justify(gtk::Justification::Center).max_width_chars(42).css_classes(["note"]).build();
-        let blank = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(20).valign(gtk::Align::Center).halign(gtk::Align::Center).build();
+        let blank = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).valign(gtk::Align::Center).halign(gtk::Align::Center).build();
         blank.append(&empty.area);
         blank.append(&empty_note);
 
         let viewer = Viewer::default();
+        viewer.add_css_class("viewer");
         viewer.update_property(&[gtk::accessible::Property::Label("Image. Scroll to zoom, double-click for full size")]);
         let compare = gtk::ToggleButton::builder().label("Compare").tooltip_text("Drag the line between before and after").build();
         let facts = gtk::Label::builder().hexpand(true).xalign(1.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["note"]).build();
-        let actions_bar = gtk::Box::builder().spacing(8).margin_start(20).margin_end(20).margin_bottom(8).build();
+        let actions_bar = gtk::Box::builder().spacing(6).margin_start(8).margin_end(8).margin_bottom(4).build();
         for (label, action) in [("Reuse settings", "win.reuse"), ("Vary", "win.vary"), ("Edit", "win.edit")] {
             actions_bar.append(&gtk::Button::builder().label(label).action_name(action).build());
         }
@@ -188,7 +190,7 @@ impl App {
         booth.add_named(&image_page, Some("image"));
         booth.add_named(&canvas.root, Some("boxes"));
 
-        let zones = gtk::Box::builder().spacing(16).homogeneous(true).visible(false).css_classes(["zones"]).build();
+        let zones = gtk::Box::builder().spacing(5).halign(gtk::Align::Center).valign(gtk::Align::Start).visible(false).css_classes(["zones"]).build();
         let toast_text = gtk::Label::builder().wrap(true).max_width_chars(60).css_classes(["toast"]).build();
         let toast = gtk::Revealer::builder().child(&toast_text).valign(gtk::Align::End).halign(gtk::Align::Center).transition_type(gtk::RevealerTransitionType::Crossfade).can_target(false).build();
         let over = gtk::Overlay::builder().child(&booth).build();
@@ -203,13 +205,13 @@ impl App {
         right.append(&strip.root);
 
         let bench = Bench::new();
-        let work = gtk::Paned::builder().start_child(&bench.root).end_child(&right).resize_start_child(false).shrink_start_child(false).shrink_end_child(false).position(400).build();
+        let work = gtk::Paned::builder().start_child(&bench.root).end_child(&right).resize_start_child(false).shrink_start_child(false).shrink_end_child(false).position(340).build();
         let models = Models::new(&engine);
         let pages = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(120).build();
         pages.add_named(&work, Some("work"));
         pages.add_named(&models.root, Some("models"));
 
-        let window = gtk::ApplicationWindow::builder().application(gtk_app).title("bloom").default_width(1400).default_height(900).titlebar(&header).child(&pages).build();
+        let window = gtk::ApplicationWindow::builder().application(gtk_app).title("bloom").default_width(1280).default_height(800).titlebar(&header).child(&pages).build();
 
         let app = Rc::new(App {
             window, bench, canvas, strip, models, engine, pages, booth, viewer, modes, models_button, gpu, empty, empty_note, zones,
@@ -237,7 +239,8 @@ impl App {
         app.wire_models();
         app.modes[mode as usize].set_active(true);
         app.open_mode(mode);
-        app.rescan();
+        app.rescan(false);
+        app.watch_library();
         app.load_history();
 
         glib::spawn_future_local(glib::clone!(#[strong] app, async move {
@@ -292,6 +295,7 @@ impl App {
         b.edit_more.set_visible(mode == Mode::Edit);
         b.match_source.set_visible(mode == Mode::Edit);
         b.boxes_part.set_visible(mode == Mode::Moss);
+        b.style_row.set_visible(mode == Mode::Moss);
         b.start_part.set_visible(mode != Mode::Edit);
         self.fill();
         self.show_page();
@@ -313,6 +317,8 @@ impl App {
         pick(&b.sampler, &SAMPLERS, &r.sampler);
         pick(&b.scheduler, &SCHEDULERS, &r.scheduler);
 
+        b.style.set_selected(STYLES.iter().position(|s| s.0 == r.style).map_or(0, |n| n as u32 + 1));
+
         let source = |n: usize| r.sources.get(n).map(|s| s.path.as_path());
         if r.mode == Mode::Edit {
             b.first.show(source(0));
@@ -331,7 +337,7 @@ impl App {
         self.canvas.load(&r.layout, (r.width, r.height));
         self.fill_boxes();
         self.fill_loras(&r);
-        self.fill_model_list(&r);
+        self.fill_files(&r);
         self.loading.set(false);
         self.after_edit();
     }
@@ -342,6 +348,10 @@ impl App {
         let (r, b) = (self.draft(), &self.bench);
         b.prompt_hint.set_visible(r.prompt.is_empty());
         b.negative.set_visible(r.cfg > 1.0 && r.mode != Mode::Edit);
+        b.style.set_tooltip_text(Some(&styles::text(&r.style).map_or_else(
+            || "Adds camera, light and detail to a short prompt".to_owned(),
+            |t| format!("Added after your prompt: {t}"),
+        )));
         b.choose_steps(r.speed());
         b.steps_note.set_label(r.speed().map_or("Your own settings", |n| speeds(r.mode)[n].about));
         b.size.set_label(&format!("{} × {}", r.width, r.height));
@@ -436,7 +446,7 @@ impl App {
                     b.progress.set_fraction(done as f64 / all.max(1) as f64);
                     format!("{} of {}. You can keep working", hf::size(done), hf::size(all))
                 }
-                Next::Missing(name) => format!("{name} is not in your library. Remove it, or drop the file here"),
+                Next::Missing(name) => format!("{name} is not in your library. Choose another, or drop the file here"),
                 Next::Blocked(why) => why.into(),
                 Next::Generate => "Ctrl+Enter".into(),
             });
@@ -462,6 +472,8 @@ impl App {
                 missing.iter().filter(|m| self.models.is_active(m)).for_each(|m| self.engine.stop_download(m));
             }
             Next::Generate => {
+                // Leave the box canvas to watch the image; going back to it meanwhile is up to them.
+                self.bench.draw_boxes.set_active(false);
                 let keep = self.bench.keep_seed.is_active();
                 for n in 0..self.bench.count.value_as_int() as u64 {
                     let mut r = self.draft();
@@ -487,6 +499,7 @@ impl App {
                 self.steps.set(recipe.steps);
                 b.flower.set(recipe.steps, 0);
                 self.empty.set(recipe.steps, 0);
+                self.empty_note.set_visible(false);
                 b.stop.set_visible(true);
                 b.status.set_label("Loading models");
                 self.failed.replace(Some(*recipe));
@@ -528,6 +541,7 @@ impl App {
                     }
                 }
                 b.stop.set_visible(false);
+                self.empty_note.set_visible(true);
                 self.offer();
             }
             Event::Download { file, state } => {
@@ -537,7 +551,7 @@ impl App {
                 }
                 self.models.note(&file, state);
                 if done {
-                    self.rescan();
+                    self.rescan(false);
                 } else {
                     self.models.refresh(&self.lib.borrow());
                     self.offer();
@@ -800,7 +814,7 @@ impl App {
                 Ok(Ok((folder, path))) => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     app.toast(&format!("Added {name} to {}", folder.dirs()[0].replace('_', " ")));
-                    app.rescan();
+                    app.rescan(false);
                 }
                 Ok(Err(e)) => app.toast(&plain(&e)),
                 Err(_) => app.toast("That file could not be added"),
@@ -824,27 +838,94 @@ impl App {
 
     // ---- library -------------------------------------------------------------------------
 
-    pub fn rescan(self: &Rc<Self>) {
+    /// `announce` names files that were not there before.
+    pub fn rescan(self: &Rc<Self>, announce: bool) {
         let roots = self.engine.settings.lock().unwrap().model_roots();
         let scan = self.engine.rt.spawn_blocking(move || Library::scan(&roots));
         glib::spawn_future_local(glib::clone!(#[strong(rename_to = app)] self, async move {
             if let Ok(lib) = scan.await {
-                app.lib.replace(lib);
+                let old = app.lib.replace(lib);
+                if announce {
+                    let lib = app.lib.borrow();
+                    let new: Vec<&str> = lib.entries.iter().filter(|e| old.entries.iter().all(|o| o.path != e.path)).map(|e| e.title()).collect();
+                    match new[..] {
+                        [] => {}
+                        [name] => app.toast(&format!("Found {name}")),
+                        [name, ..] => app.toast(&format!("Found {name} and {} more", new.len() - 1)),
+                    }
+                }
                 app.models.refresh(&app.lib.borrow());
-                app.fill();
+                app.models.show_library(&app.lib.borrow());
+                // Only the file lists: refilling everything would take the focus from a box being typed in.
+                let was = app.loading.replace(true);
+                app.fill_files(&app.draft());
+                app.loading.set(was);
+                app.after_edit();
             }
         }));
     }
 
-    fn fill_model_list(&self, r: &Recipe) {
-        let lib = self.lib.borrow();
-        let mut names: Vec<&str> = lib.models(r.mode).map(|e| e.name.as_str()).collect();
-        let at = names.iter().position(|n| *n == r.model || n.rsplit('/').next() == Some(&r.model)).unwrap_or_else(|| {
-            names.insert(0, &r.model);
-            0
+    /// Notices model files added, replaced or removed outside bloom.
+    fn watch_library(self: &Rc<Self>) {
+        let app = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let (mut known, mut last) = (None, None);
+            loop {
+                let Some(me) = app.upgrade() else { return };
+                let roots = me.engine.settings.lock().unwrap().model_roots();
+                let look = me.engine.rt.spawn_blocking(move || library::snapshot(&roots));
+                drop(me);
+                let now = look.await.ok();
+                let Some(me) = app.upgrade() else { return };
+                if known.is_none() {
+                    known = now.clone();
+                }
+                // Two looks alike, so a file still being copied in does not cause a scan every time.
+                if now == last && now != known {
+                    known = now.clone();
+                    me.rescan(true);
+                }
+                last = now;
+                drop(me);
+                glib::timeout_future(Duration::from_millis(1500)).await;
+            }
         });
-        self.bench.model.set_model(Some(&gtk::StringList::new(&names)));
-        self.bench.model.set_selected(at as u32);
+    }
+
+    fn fill_files(&self, r: &Recipe) {
+        let lib = self.lib.borrow();
+        let set = |d: &gtk::DropDown, mut names: Vec<String>, chosen: &str| {
+            let at = names.iter().position(|n| n == chosen || n.rsplit('/').next() == Some(chosen)).unwrap_or_else(|| {
+                // A file that is gone stays listed after the default, so the choice is still visible.
+                let at = names.len().min(1);
+                names.insert(at, chosen.to_owned());
+                at
+            });
+            let old = d.model().and_downcast::<gtk::StringList>();
+            let same = old.is_some_and(|m| m.n_items() as usize == names.len() && names.iter().enumerate().all(|(n, s)| m.string(n as u32).as_deref() == Some(s)));
+            if !same {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                d.set_model(Some(&gtk::StringList::new(&names)));
+            }
+            d.set_selected(at as u32);
+        };
+        set(&self.bench.model, lib.models(r.mode).map(|e| e.name.clone()).collect(), &r.model);
+        for (d, folder, chosen) in [(&self.bench.text_encoder, Folder::TextEncoders, &r.text_encoder), (&self.bench.vae, Folder::Vae, &r.vae)] {
+            let names = lib.choices(folder, r.mode);
+            let now = chosen.clone().unwrap_or_else(|| names[0].clone());
+            set(d, names, &now);
+        }
+    }
+
+    /// Shows one of bloom's model folders in the file manager, making it first if need be.
+    fn open_folder(self: &Rc<Self>, folder: Folder) {
+        let dir = crate::paths::models().join(folder.dirs()[0]);
+        let made = std::fs::create_dir_all(&dir).map_err(|e| e.to_string());
+        let context = WidgetExt::display(&self.window).app_launch_context();
+        let opened = made.and_then(|()| gio::AppInfo::launch_default_for_uri(&gio::File::for_path(&dir).uri(), Some(&context)).map_err(|e| e.to_string()));
+        if let Err(e) = opened {
+            self.toast(&format!("{} can't be opened: {e}", dir.display()));
+        }
     }
 
     fn fill_loras(self: &Rc<Self>, r: &Recipe) {
@@ -997,11 +1078,18 @@ impl App {
         on!(b.cfg, connect_value_changed, |app, s| app.edit(|r| r.cfg = s.value()));
         on!(b.sampler, connect_selected_notify, |app, d| app.edit(|r| r.sampler = SAMPLERS[d.selected() as usize].into()));
         on!(b.scheduler, connect_selected_notify, |app, d| app.edit(|r| r.scheduler = SCHEDULERS[d.selected() as usize].into()));
+        on!(b.style, connect_selected_notify, |app, d| app.edit(|r| {
+            r.style = d.selected().checked_sub(1).and_then(|n| STYLES.get(n as usize)).map_or("", |s| s.0).into();
+        }));
+        let picked = |d: &gtk::DropDown| d.selected_item().and_downcast::<gtk::StringObject>().map(|s| s.string().to_string());
         on!(b.model, connect_selected_item_notify, |app, d| {
-            if let Some(m) = d.selected_item().and_downcast::<gtk::StringObject>() {
-                app.edit(|r| r.model = m.string().into());
+            if let Some(m) = picked(d) {
+                app.edit(|r| r.model = m);
             }
         });
+        // The first entry is the mode's own file, kept as "no choice" so it follows what is on disk.
+        on!(b.text_encoder, connect_selected_item_notify, |app, d| app.edit(|r| r.text_encoder = picked(d).filter(|_| d.selected() > 0)));
+        on!(b.vae, connect_selected_item_notify, |app, d| app.edit(|r| r.vae = picked(d).filter(|_| d.selected() > 0)));
         for (button, lora) in b.adapters.iter().zip(EditLora::ALL) {
             on!(button, connect_clicked, |app, _b| app.set_draft(|r| {
                 r.edit.lora = lora;
@@ -1155,6 +1243,13 @@ impl App {
             }
         });
         add("trash", |app| app.trash());
+        let folder = gio::SimpleAction::new("folder", Some(glib::VariantTy::INT32));
+        folder.connect_activate(glib::clone!(#[strong(rename_to = app)] self, move |_, n| {
+            if let Some(f) = n.and_then(|v| v.get::<i32>()).and_then(|n| Folder::ALL.get(n as usize)) {
+                app.open_folder(*f);
+            }
+        }));
+        self.window.add_action(&folder);
         let rerun = gio::SimpleAction::new("rerun", Some(glib::VariantTy::INT32));
         rerun.connect_activate(glib::clone!(#[strong(rename_to = app)] self, move |_, n| {
             let steps = n.and_then(|v| v.get::<i32>()).unwrap_or(8) as u32;
@@ -1170,7 +1265,7 @@ impl App {
 
     fn wire_drops(self: &Rc<Self>) {
         for (label, how) in [("Edit it", Use::Source(0)), ("Start from it", Use::Start), ("Trace boxes over it", Use::Trace), ("Reuse its settings", Use::Reuse)] {
-            let zone = gtk::Label::builder().label(label).wrap(true).justify(gtk::Justification::Center).css_classes(["zone"]).build();
+            let zone = gtk::Label::builder().label(label).css_classes(["zone"]).build();
             zone.add_controller(drop::target(glib::clone!(#[strong(rename_to = app)] self, move |d| app.take(d, how))));
             self.zones.append(&zone);
         }
@@ -1203,6 +1298,11 @@ impl App {
             }
         }));
         self.window.add_controller(paste);
+        // Clicking anywhere else leaves a text field, so the next Ctrl+V is for images.
+        let away = gtk::GestureClick::new();
+        away.set_propagation_phase(gtk::PropagationPhase::Capture);
+        away.connect_pressed(glib::clone!(#[strong(rename_to = app)] self, move |_, _, x, y| app.click_away(x, y)));
+        self.window.add_controller(away);
 
         // Bubble phase: text fields, popovers and the box canvas get these keys first.
         let keys = gtk::EventControllerKey::new();
@@ -1224,12 +1324,32 @@ impl App {
         self.window.add_controller(keys);
     }
 
-    /// Pastes an image or copied files; plain text is left to whatever has the focus.
+    /// Whether a text or number field has the keyboard.
+    fn typing(&self) -> bool {
+        gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|f| f.is::<gtk::Text>() || f.is::<gtk::TextView>())
+    }
+
+    fn click_away(&self, x: f64, y: f64) {
+        let on_text = |w: gtk::Widget| {
+            w.is::<gtk::Text>() || w.is::<gtk::TextView>() || w.ancestor(gtk::Text::static_type()).is_some() || w.ancestor(gtk::TextView::static_type()).is_some()
+        };
+        if self.typing() && !self.window.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(on_text) {
+            gtk::prelude::GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
+        }
+    }
+
+    /// Pastes an image or copied files, unless a field has the keyboard: then the paste is the field's.
     fn paste(self: &Rc<Self>) -> glib::Propagation {
         let clip = self.window.clipboard();
         let Some(kind) = drop::wanted(clip.formats()) else {
             return glib::Propagation::Proceed;
         };
+        if self.typing() {
+            if !clip.formats().union_deserialize_types().contains_type(glib::Type::STRING) {
+                self.toast("Click outside the text box, then paste to use that image");
+            }
+            return glib::Propagation::Proceed;
+        }
         clip.read_value_async(kind, glib::Priority::DEFAULT, gio::Cancellable::NONE, glib::clone!(#[strong(rename_to = app)] self, move |v| {
             app.take(v.ok().as_ref().and_then(drop::read), Use::Auto);
         }));
@@ -1286,7 +1406,7 @@ impl App {
     fn folders_changed(self: &Rc<Self>) {
         self.save_session();
         self.show_folders();
-        self.rescan();
+        self.rescan(false);
     }
 
     fn show_folders(self: &Rc<Self>) {

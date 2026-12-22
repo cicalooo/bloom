@@ -108,7 +108,7 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
         };
         positive = add("positive", "CLIPTextEncode", json!({ "clip": clip, "text": r.model_prompt() }));
         negative = if r.cfg > 1.0 {
-            add("negative", "CLIPTextEncode", json!({ "clip": clip, "text": r.negative }))
+            add("negative", "CLIPTextEncode", json!({ "clip": clip, "text": r.model_negative() }))
         } else {
             add("negative", "ConditioningZeroOut", json!({ "conditioning": positive }))
         };

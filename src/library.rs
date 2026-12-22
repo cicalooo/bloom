@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Folder {
@@ -16,6 +17,15 @@ pub enum Folder {
 
 impl Folder {
     pub const ALL: [Folder; 4] = [Folder::Models, Folder::TextEncoders, Folder::Vae, Folder::Loras];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Folder::Models => "models",
+            Folder::TextEncoders => "CLIP",
+            Folder::Vae => "VAE",
+            Folder::Loras => "LoRAs",
+        }
+    }
 
     /// First name is where bloom writes; the rest are older ComfyUI names it also reads.
     pub fn dirs(self) -> &'static [&'static str] {
@@ -62,6 +72,7 @@ pub struct Entry {
     pub path: PathBuf,
     pub family: Family,
     pub role: LoraRole,
+    pub bytes: u64,
 }
 
 impl Entry {
@@ -87,10 +98,11 @@ impl Library {
                 for dir in folder.dirs() {
                     let base = root.join(dir);
                     walk(&base, 0, &mut |path| {
+                        // A file still being copied is not there yet.
+                        let Some((header, bytes)) = whole(path) else { return };
                         let name = path.strip_prefix(&base).unwrap_or(path).to_string_lossy().into_owned();
-                        let family = header(path).map_or(Family::Other, |h| family(&h));
-                        let role = role(&name);
-                        entries.push(Entry { folder, name, path: path.into(), family, role });
+                        let (family, role) = (family(&header), role(&name));
+                        entries.push(Entry { folder, name, path: path.into(), family, role, bytes });
                     });
                 }
             }
@@ -105,6 +117,25 @@ impl Library {
 
     pub fn models(&self, mode: Mode) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(move |e| e.folder == Folder::Models && e.family.fits(mode))
+    }
+
+    /// The text encoder or VAE a mode uses unless told otherwise. Any precision of the right encoder
+    /// will do, and with none on disk this is the one bloom downloads.
+    pub fn default_file(&self, folder: Folder, mode: Mode) -> String {
+        let (wanted, stem) = match folder {
+            Folder::TextEncoders => (mode.text_encoder(), if mode == Mode::Moss { "qwen3.5_9b" } else { "qwen3vl_4b" }),
+            _ => (mode.vae(), mode.vae()),
+        };
+        let other = || self.entries.iter().find(|e| e.folder == folder && e.file_name().starts_with(stem));
+        self.find(folder, wanted).or_else(other).map_or_else(|| wanted.to_owned(), |e| e.name.clone())
+    }
+
+    /// The default first, then everything else in that folder except the other model's own file.
+    pub fn choices(&self, folder: Folder, mode: Mode) -> Vec<String> {
+        let own = self.default_file(folder, mode);
+        let not = self.default_file(folder, if mode == Mode::Moss { Mode::Krea } else { Mode::Moss });
+        let rest = self.entries.iter().filter(|e| e.folder == folder && e.name != own && e.name != not).map(|e| e.name.clone());
+        std::iter::once(own.clone()).chain(rest).collect()
     }
 
     pub fn style_loras(&self) -> impl Iterator<Item = &Entry> {
@@ -122,20 +153,15 @@ impl Library {
             }
         };
         let model = get(Folder::Models, &r.model);
-        let vae = get(Folder::Vae, r.mode.vae());
+        let mut part = |folder, chosen: &Option<String>| match chosen {
+            Some(name) => get(folder, name),
+            None => get(folder, &self.default_file(folder, r.mode)),
+        };
+        let text_encoder = part(Folder::TextEncoders, &r.text_encoder);
+        let vae = part(Folder::Vae, &r.vae);
         let speed_lora = r.speed_lora.as_ref().map(|n| get(Folder::Loras, n));
         for l in r.loras.iter().filter(|l| l.on) {
             get(Folder::Loras, &l.name);
-        }
-        // Any precision of the right encoder will do; prefer the one bloom downloads.
-        let wanted = r.mode.text_encoder();
-        let stem = if r.mode == Mode::Moss { "qwen3.5_9b" } else { "qwen3vl_4b" };
-        let text_encoder = self
-            .find(Folder::TextEncoders, wanted)
-            .or_else(|| self.entries.iter().find(|e| e.folder == Folder::TextEncoders && e.file_name().starts_with(stem)))
-            .map(|e| e.name.clone());
-        if text_encoder.is_none() {
-            missing.push(wanted.to_owned());
         }
         let edit_lora = (r.mode == Mode::Edit).then(|| {
             let lora = r.edit.lora;
@@ -146,7 +172,7 @@ impl Library {
             found.map(|e| e.name.clone()).unwrap_or_default()
         });
         if missing.is_empty() {
-            Ok(Files { model, text_encoder: text_encoder.unwrap_or_default(), vae, speed_lora, edit_lora })
+            Ok(Files { model, text_encoder, vae, speed_lora, edit_lora })
         } else {
             Err(missing)
         }
@@ -165,6 +191,31 @@ fn walk(dir: &Path, depth: usize, found: &mut impl FnMut(&Path)) {
             found(&path);
         }
     }
+}
+
+/// Every model file with its size and time, cheap enough to ask for every few seconds.
+/// Watching beats file events here: it also works on network drives and through symlinks.
+pub fn snapshot(roots: &[PathBuf]) -> Vec<(PathBuf, u64, Option<SystemTime>)> {
+    let mut seen = vec![];
+    for dir in roots.iter().flat_map(|r| Folder::ALL.iter().flat_map(|f| f.dirs()).map(|d| r.join(d))) {
+        walk(&dir, 0, &mut |path| {
+            if let Ok(m) = path.metadata() {
+                seen.push((path.into(), m.len(), m.modified().ok()));
+            }
+        });
+    }
+    seen.sort();
+    seen
+}
+
+/// The header and size of a file that is as long as its header says.
+fn whole(path: &Path) -> Option<(Map<String, Value>, u64)> {
+    let mut len = [0; 8];
+    std::fs::File::open(path).ok()?.read_exact(&mut len).ok()?;
+    let header = header(path).ok()?;
+    let bytes = path.metadata().ok()?.len();
+    let end = header.values().filter_map(|t| t["data_offsets"][1].as_u64()).max().unwrap_or(0);
+    (bytes >= 8 + u64::from_le_bytes(len) + end).then_some((header, bytes))
 }
 
 /// The JSON header of a safetensors file; the weights are never read.
@@ -261,6 +312,33 @@ mod tests {
         assert_eq!(role("Krea2/krea2_identity_edit_v1_2_r64.safetensors"), LoraRole::Edit);
         assert_eq!(role("krea2_darkbrush.safetensors"), LoraRole::Style);
         assert_eq!(role("footsteps_in_snow.safetensors"), LoraRole::Style);
+    }
+
+    #[test]
+    fn half_copied_files_wait_and_other_encoders_and_vaes_can_be_picked() {
+        let root = std::env::temp_dir().join(format!("bloom-pick-{}", std::process::id()));
+        let roots = std::slice::from_ref(&root);
+        let put = |rel: &str, body: usize| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let json = br#"{"decoder.x":{"data_offsets":[0,64]}}"#;
+            std::fs::write(p, [&(json.len() as u64).to_le_bytes()[..], json, &vec![0; body]].concat()).unwrap();
+        };
+        put("vae/mine.safetensors", 10);
+        let before = snapshot(roots);
+        assert_eq!((before.len(), Library::scan(roots).entries.len()), (1, 0));
+        put("vae/mine.safetensors", 64);
+        put("vae/flux2-vae_small.safetensors", 64);
+        put("vae/qwen_image_vae.safetensors", 64);
+        put("clip/qwen3.5_9b_fp8.safetensors", 64);
+        assert_ne!(before, snapshot(roots));
+        let lib = Library::scan(roots);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(lib.choices(Folder::Vae, Mode::Moss), ["flux2-vae_small.safetensors", "mine.safetensors"]);
+        assert_eq!(lib.default_file(Folder::TextEncoders, Mode::Moss), "qwen3.5_9b_fp8.safetensors");
+        let r = Recipe { vae: Some("gone.safetensors".into()), ..Recipe::new(Mode::Moss) };
+        let missing = lib.resolve(&r).unwrap_err();
+        assert!(missing.contains(&"gone.safetensors".to_owned()) && !missing.iter().any(|m| m.contains("qwen")), "{missing:?}");
     }
 
     #[test]

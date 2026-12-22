@@ -5,8 +5,6 @@ use std::cell::Cell;
 use std::f64::consts::TAU;
 use std::rc::Rc;
 
-const PETAL: (f64, f64, f64) = (1.0, 0.561, 0.78);
-const EDGE: (f64, f64, f64) = (0.62, 0.23, 0.43);
 const POLLEN: (f64, f64, f64) = (1.0, 0.784, 0.239);
 const OUTLINE: (f64, f64, f64) = (0.81, 0.81, 0.81);
 
@@ -27,11 +25,14 @@ impl Flower {
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .accessible_role(gtk::AccessibleRole::Presentation)
+            .css_classes(["flower"])
             .build();
         let me = Flower { area, petals: Rc::new(Cell::new(petals)), open: Rc::default(), target: Rc::default() };
         let (petals, open) = (me.petals.clone(), me.open.clone());
-        me.area.set_draw_func(move |_, cr, w, h| {
-            let _ = draw(cr, w as f64, h as f64, petals.get(), open.get());
+        me.area.set_draw_func(move |area, cr, w, h| {
+            let c = area.color();
+            let petal = (c.red() as f64, c.green() as f64, c.blue() as f64);
+            let _ = draw(cr, w as f64, h as f64, petals.get(), open.get(), petal);
         });
         me
     }
@@ -85,7 +86,7 @@ pub fn rings(n: u32) -> Vec<u32> {
     }
 }
 
-fn draw(cr: &Context, w: f64, h: f64, petals: u32, open: f64) -> Result<(), gtk::cairo::Error> {
+fn draw(cr: &Context, w: f64, h: f64, petals: u32, open: f64, colour: (f64, f64, f64)) -> Result<(), gtk::cairo::Error> {
     let radius = w.min(h) / 2.0 - 1.5;
     cr.translate(w / 2.0, h / 2.0);
     let line = (radius / 26.0).clamp(0.8, 2.5);
@@ -104,9 +105,9 @@ fn draw(cr: &Context, w: f64, h: f64, petals: u32, open: f64) -> Result<(), gtk:
             if grown > 0.0 {
                 let ease = 1.0 - (1.0 - grown).powi(3);
                 petal(cr, length * ease, half * ease);
-                cr.set_source_rgb(PETAL.0, PETAL.1, PETAL.2);
+                cr.set_source_rgb(colour.0, colour.1, colour.2);
                 cr.fill_preserve()?;
-                cr.set_source_rgb(EDGE.0, EDGE.1, EDGE.2);
+                cr.set_source_rgb(colour.0 * 0.5, colour.1 * 0.5, colour.2 * 0.5);
                 cr.stroke()?;
             }
             cr.restore()?;
@@ -144,8 +145,8 @@ mod tests {
     fn draws_at_any_size_and_count() {
         let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 40, 40).unwrap();
         for (n, open) in [(0, 0.0), (1, 0.5), (2, 2.0), (25, 7.3), (52, 52.0)] {
-            draw(&Context::new(&surface).unwrap(), 40.0, 40.0, n, open).unwrap();
-            draw(&Context::new(&surface).unwrap(), 2.0, 2.0, n, open).unwrap();
+            draw(&Context::new(&surface).unwrap(), 40.0, 40.0, n, open, (0.0, 0.4, 1.0)).unwrap();
+            draw(&Context::new(&surface).unwrap(), 2.0, 2.0, n, open, (0.0, 0.4, 1.0)).unwrap();
         }
     }
 }

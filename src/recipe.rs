@@ -1,4 +1,5 @@
 use crate::layout::Layout;
+use crate::styles;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -209,8 +210,13 @@ pub struct Recipe {
     pub scheduler: String,
     pub skip_layer: bool,
     pub model: String,
+    /// `None` uses the file that belongs to the mode.
+    pub text_encoder: Option<String>,
+    pub vae: Option<String>,
     pub speed_lora: Option<String>,
     pub loras: Vec<LoraUse>,
+    /// A name from `styles`, for MOSS. Empty for none.
+    pub style: String,
     pub layout: Layout,
     pub edit: Edit,
     /// Edit: the image and an optional second reference. Elsewhere: the start image.
@@ -240,8 +246,11 @@ impl Recipe {
             scheduler: "simple".into(),
             skip_layer: false,
             model: String::new(),
+            text_encoder: None,
+            vae: None,
             speed_lora: None,
             loras: vec![],
+            style: String::new(),
             layout: Layout::default(),
             edit: Edit::default(),
             sources: vec![],
@@ -258,7 +267,11 @@ impl Recipe {
         self.sampler = s.sampler.into();
         self.scheduler = "simple".into();
         self.skip_layer = s.skip_layer;
-        self.model = s.model.into();
+        // bloom's own models follow the steps, since each is made for some of them. One picked by hand stays.
+        let file = self.model.rsplit('/').next().unwrap_or_default();
+        if file.is_empty() || speeds(self.mode).iter().any(|k| k.model == file) {
+            self.model = s.model.into();
+        }
         self.speed_lora = s.lora.map(Into::into);
     }
 
@@ -269,10 +282,20 @@ impl Recipe {
 
     /// The text the model reads: the plain prompt, or the layout JSON once there are boxes.
     pub fn model_prompt(&self) -> String {
-        if self.mode == Mode::Moss && self.layout.has_boxes() {
-            self.layout.to_json(&self.prompt, self.width, self.height)
+        if self.mode != Mode::Moss {
+            return self.prompt.clone();
+        }
+        let prompt = styles::text(&self.style).map_or_else(|| self.prompt.clone(), |look| styles::join(&self.prompt, look));
+        if self.layout.has_boxes() { self.layout.to_json(&prompt, self.width, self.height) } else { prompt }
+    }
+
+    pub fn model_negative(&self) -> String {
+        if self.mode != Mode::Moss || styles::text(&self.style).is_none() {
+            self.negative.clone()
+        } else if self.negative.trim().is_empty() {
+            styles::NEGATIVE.into()
         } else {
-            self.prompt.clone()
+            format!("{}, {}", self.negative.trim(), styles::NEGATIVE)
         }
     }
 
@@ -312,6 +335,40 @@ mod tests {
         assert_eq!(Recipe::new(Mode::Edit).edit.lora.nodes(), EditNodes::Legacy);
         assert_eq!(EditLora::Identity2.nodes(), EditNodes::V2);
         assert_eq!(EditLora::General2.nodes(), EditNodes::V2);
+    }
+
+    #[test]
+    fn styles_reach_moss_alone_and_in_the_right_place() {
+        let mut r = Recipe { prompt: "a fox in snow".into(), style: "Macro photo".into(), ..Recipe::new(Mode::Moss) };
+        assert!(r.model_prompt().starts_with("a fox in snow. A macro photograph"));
+        assert_eq!(r.model_negative(), styles::NEGATIVE);
+        r.layout.items.push(Default::default());
+        let json: serde_json::Value = serde_json::from_str(&r.model_prompt()).unwrap();
+        assert!(json["summary"]["caption"].as_str().unwrap().contains("macro photograph"));
+        r.style = "no longer here".into();
+        assert!(!r.model_prompt().contains("macro") && r.model_negative().is_empty());
+        let krea = Recipe { style: "Macro photo".into(), mode: Mode::Krea, ..r };
+        assert_eq!(krea.model_prompt(), "a fox in snow");
+        assert_eq!(styles::join("says \"HI\"", "B."), "says \"HI\" B.");
+        assert_eq!(styles::join(" ", "B."), "B.");
+    }
+
+    #[test]
+    fn a_model_picked_by_hand_survives_a_change_of_steps() {
+        let mut r = Recipe::new(Mode::Krea);
+        r.model = format!("Krea2/{KREA_TURBO}");
+        r.set_speed(&KREA[3]);
+        assert_eq!(r.model, KREA_RAW);
+        r.model = "my_finetune.safetensors".into();
+        r.set_speed(&KREA[1]);
+        assert_eq!((r.model.as_str(), r.steps), ("my_finetune.safetensors", 4));
+    }
+
+    #[test]
+    fn recipes_saved_before_these_choices_still_load() {
+        let mut old = serde_json::to_value(Recipe::new(Mode::Moss)).unwrap();
+        ["text_encoder", "vae", "style"].iter().for_each(|k| drop(old.as_object_mut().unwrap().remove(*k)));
+        assert_eq!(serde_json::from_value::<Recipe>(old).unwrap(), Recipe::new(Mode::Moss));
     }
 
     #[test]

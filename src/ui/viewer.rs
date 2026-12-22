@@ -99,7 +99,7 @@ impl WidgetImpl for Inner {
             s.append_scaled_texture(before, filter, &rect);
             s.pop();
             let line = graphene::Rect::new(at as f32 - 1.5, y as f32, 3.0, size.1 as f32);
-            s.append_color(&gdk::RGBA::new(1.0, 0.561, 0.78, 1.0), &line);
+            s.append_color(&me.color(), &line);
         }
     }
 }

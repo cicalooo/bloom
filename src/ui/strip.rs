@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::engine::Engine;
 
-const THUMB: i32 = 104;
+const THUMB: i32 = 76;
 
 pub struct Strip {
     pub root: gtk::ScrolledWindow,
@@ -59,7 +59,7 @@ impl Strip {
         let root = gtk::ScrolledWindow::builder()
             .vscrollbar_policy(gtk::PolicyType::Never)
             .child(&list)
-            .min_content_height(THUMB + 28)
+            .min_content_height(THUMB + 16)
             .css_classes(["booth"])
             .build();
         // A plain wheel should move a horizontal strip.

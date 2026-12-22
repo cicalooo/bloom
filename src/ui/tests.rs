@@ -12,7 +12,7 @@ fn settle(ms: u64) {
 }
 
 fn wait_for(what: &str, f: impl Fn() -> bool) {
-    for _ in 0..500 {
+    for _ in 0..900 {
         if f() {
             return;
         }
@@ -89,10 +89,18 @@ fn the_whole_window() {
     // SAFETY: nothing else is running in this process yet.
     unsafe {
         std::env::set_var("BLOOM_HOME", home.join("install"));
+        std::env::remove_var("XDG_CURRENT_DESKTOP");
         for k in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
             std::env::set_var(k, home.join(k));
         }
     }
+    // Stands in for the file manager, so opening a folder can be checked without one appearing.
+    std::fs::write(home.join("files.sh"), format!("echo \"$1\" > '{}'\n", home.join("opened").display())).unwrap();
+    let apps = home.join("XDG_DATA_HOME/applications");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::create_dir_all(home.join("XDG_CONFIG_HOME")).unwrap();
+    std::fs::write(apps.join("files.desktop"), format!("[Desktop Entry]\nType=Application\nName=Files\nExec=/bin/sh {} %u\nMimeType=inode/directory;\n", home.join("files.sh").display())).unwrap();
+    std::fs::write(home.join("XDG_CONFIG_HOME/mimeapps.list"), "[Default Applications]\ninode/directory=files.desktop\n").unwrap();
     gtk::init().unwrap();
     let css: Rc<RefCell<Vec<String>>> = Rc::default();
     load_look(glib::clone!(#[strong] css, move |e| css.borrow_mut().push(e)));
@@ -129,7 +137,7 @@ fn the_whole_window() {
         safetensors(&models.join("text_encoders").join(mode.text_encoder()), "model.layers.0");
         safetensors(&models.join("vae").join(mode.vae()), "decoder.");
     }
-    app.rescan();
+    app.rescan(false);
     wait_for("the library is read", || matches!(app.next(), Next::Blocked(_)));
     app.bench.buffers[0].set_text("tulips in rain");
     assert_eq!((app.next(), app.draft().prompt.as_str()), (Next::Generate, "tulips in rain"));
@@ -144,6 +152,32 @@ fn the_whole_window() {
     assert_eq!(list.row_at_index(0).unwrap().widget_name(), "my_style.safetensors");
     app.set_draft(|r| r.loras.push(LoraUse { name: "my_style.safetensors".into(), strength: 0.8, on: true }));
     assert_eq!(app.next(), Next::Generate);
+
+    // Files copied in by hand turn up on their own, once whole, and can be picked for each part.
+    let vae = models.join("vae/mine.safetensors");
+    std::fs::write(&vae, [&40u64.to_le_bytes()[..], b"{\"decoder.x\":{\"data_offsets\":[0,4096]}}  "].concat()).unwrap();
+    settle(4000);
+    assert!(app.lib.borrow().find(Folder::Vae, "mine.safetensors").is_none(), "a half-copied file was offered");
+    std::fs::write(&vae, [&40u64.to_le_bytes()[..], b"{\"decoder.x\":{\"data_offsets\":[0,4096]}}  ", &[0; 4096]].concat()).unwrap();
+    safetensors(&models.join("diffusion_models/mine_too/krea_tune.safetensors"), "txtfusion.projector.weight");
+    wait_for("the copied files", || app.lib.borrow().find(Folder::Vae, "mine.safetensors").is_some());
+    assert!(app.toast_text.label().starts_with("Found krea_tune and 1 more"), "{}", app.toast_text.label());
+    let pick = |d: &gtk::DropDown, name: &str| {
+        let m = d.model().and_downcast::<gtk::StringList>().unwrap();
+        let at = (0..m.n_items()).find(|n| m.string(*n).unwrap() == name).unwrap_or_else(|| panic!("{name} is not listed"));
+        d.set_selected(at);
+    };
+    pick(&app.bench.vae, "mine.safetensors");
+    pick(&app.bench.model, "mine_too/krea_tune.safetensors");
+    app.bench.steps.first_child().and_downcast::<gtk::ToggleButton>().unwrap().emit_clicked();
+    let r = app.draft();
+    assert_eq!((r.vae.as_deref(), r.model.as_str(), r.steps), (Some("mine.safetensors"), "mine_too/krea_tune.safetensors", 2));
+    assert_eq!((app.lib.borrow().resolve(&r).unwrap().vae.as_str(), app.next()), ("mine.safetensors", Next::Generate));
+    app.bench.vae.set_selected(0);
+    assert_eq!(app.draft().vae, None);
+    app.set_draft(|r| *r = Recipe { prompt: r.prompt.clone(), loras: r.loras.clone(), ..Recipe::new(Mode::Krea) });
+    WidgetExt::activate_action(&app.window, "win.folder", Some(&3i32.to_variant())).unwrap();
+    wait_for("the LoRA folder opens", || std::fs::read_to_string(home.join("opened")).is_ok_and(|s| s.trim().ends_with("/install/models/loras")));
 
     // Drops land where each bench wants them. Big photos shrink; two at once fill both slots.
     let (big, small) = (home.join("big.png"), home.join("small.png"));
@@ -170,10 +204,26 @@ fn the_whole_window() {
     assert_eq!(offer("image/png"), Some(gdk::Texture::static_type()));
     assert_eq!(offer("text/plain"), None);
 
-    // A pasted picture works like a dropped one, and own drags leave as files.
+    // A pasted picture works like a dropped one, unless a field has the keyboard.
     app.open_mode(Mode::Krea);
     app.set_draft(|r| r.sources.clear());
     app.window.clipboard().set_texture(&gdk::Texture::from_filename(&small).unwrap());
+    settle(100);
+    let at = |w: &gtk::Widget| {
+        let b = w.compute_bounds(&app.window).unwrap();
+        ((b.x() + b.width() / 2.0) as f64, (b.y() + b.height() / 2.0) as f64)
+    };
+    let (prompt, booth) = (at(app.bench.prompt.upcast_ref()), at(app.booth.upcast_ref()));
+    for field in [app.bench.prompt.upcast_ref::<gtk::Widget>(), app.bench.seed.upcast_ref(), app.bench.count.upcast_ref()] {
+        field.grab_focus();
+        assert!(app.typing());
+        assert_eq!(app.paste(), glib::Propagation::Proceed);
+    }
+    assert!(app.toast_text.label().contains("outside the text box") && app.draft().sources.is_empty());
+    app.click_away(prompt.0, prompt.1);
+    assert!(app.typing(), "clicking in the prompt must not leave it");
+    app.click_away(booth.0, booth.1);
+    assert!(!app.typing());
     assert_eq!(app.paste(), glib::Propagation::Stop);
     wait_for("the pasted image", || app.draft().sources.len() == 1);
     app.window.clipboard().set_text("words");
@@ -198,8 +248,25 @@ fn the_whole_window() {
     let r = app.draft();
     assert_eq!((r.width, r.height, app.canvas.layout()), (720, 1280, r.layout));
 
+    // Unchosen boxes take one line; the chosen one opens.
+    app.canvas.select(Some(0));
+    settle(200);
+    let heights: Vec<i32> = (0..2).map(|n| app.bench.boxes.row_at_index(n).unwrap().height()).collect();
+    assert!(heights[1] <= 36 && heights[0] > heights[1] && heights[0] <= 72, "{heights:?}");
+
+    // A style reaches the caption MOSS reads, and pressing Generate leaves the box canvas.
+    app.bench.style.set_selected(1);
+    assert_eq!(app.draft().style, STYLES[0].0);
+    assert!(app.draft().model_prompt().contains(STYLES[0].1));
+    assert!(app.bench.draw_boxes.is_active());
+    assert_eq!(app.next(), Next::Generate);
+    app.press();
+    assert!(!app.bench.draw_boxes.is_active());
+    assert_ne!(app.booth.visible_child_name().as_deref(), Some("boxes"));
+    // The stand-in Python cannot start, so this job ends here without touching a model.
+    wait_for("the job gives up", || app.trouble.root.reveals_child() && app.running.get().is_none());
+
     // A job, from start to finished image, then reuse; then one that fails.
-    app.bench.draw_boxes.set_active(false);
     let made = home.join("out/2026-12-22/20-00-00-7.png");
     let raw = home.join("raw.png");
     picture(&raw, 512, 512);
@@ -223,10 +290,18 @@ fn the_whole_window() {
     app.on_event(Event::Idle);
     assert!(app.trouble.root.reveals_child() && app.trouble.again.is_visible());
 
+    // Small targets: an empty image slot is one line, and the drop choices are a slim row.
+    app.open_mode(Mode::Moss);
+    app.zones.set_visible(true);
+    settle(200);
+    assert!(app.bench.start.button.height() <= 32, "start slot is {} high", app.bench.start.button.height());
+    assert!(app.zones.height() <= 48 && app.zones.width() < app.booth.width(), "drop row is {}×{}", app.zones.width(), app.zones.height());
+    app.zones.set_visible(false);
+
     // Every page, at the default size and at a small laptop's.
     let mut dump = String::new();
     let mut wrong = vec![];
-    for (w, h) in [(1400, 900), (1100, 700)] {
+    for (w, h) in [(1280, 800), (1000, 640)] {
         app.window.set_default_size(w, h);
         for page in 0..4 {
             if page < 3 { app.open_mode(Mode::ALL[page]) } else { app.models_button.set_active(true) }

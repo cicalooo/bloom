@@ -1,10 +1,15 @@
 #!/bin/sh
-# Builds bloom and adds it to your launcher. Models and ComfyUI stay in ./install.
+# Builds bloom and adds it to your launcher. Run it again after `git pull` to update.
+# Models and ComfyUI stay in ./install.
 set -e
 cd "$(dirname "$0")/.."
 cargo build --release
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps
 ln -sf "$PWD/target/release/bloom" ~/.local/bin/bloom
-sed "s|^Exec=.*|Exec=$PWD/target/release/bloom|" data/io.github.cicalooo.bloom.desktop > ~/.local/share/applications/io.github.cicalooo.bloom.desktop
+launcher=~/.local/share/applications/io.github.cicalooo.bloom.desktop
+# An Exec line that already starts this copy may carry your own settings, such as BLOOM_HOME.
+exec_line=$(grep "^Exec=.*$PWD/target/release/bloom" "$launcher" 2>/dev/null || echo "Exec=$PWD/target/release/bloom")
+{ grep -v '^Exec=' data/io.github.cicalooo.bloom.desktop; echo "$exec_line"; } > "$launcher.new"
+mv "$launcher.new" "$launcher"
 cp data/io.github.cicalooo.bloom.svg ~/.local/share/icons/hicolor/scalable/apps/
-echo "bloom is in your launcher"
+echo "bloom is ready in your launcher. If it was open, close it and open it again"

@@ -1,117 +1,129 @@
-/* A viewing booth: neutral greys with no tint, so the images hold the only strong colour.
-   Cyclamen marks what is chosen or in progress; pollen marks what is finished. */
-@define-color theme_bg_color #525252;
-@define-color theme_fg_color #f4f4f4;
-@define-color theme_base_color #2e2e2e;
-@define-color theme_text_color #f4f4f4;
-@define-color theme_selected_bg_color #ff8fc7;
-@define-color theme_selected_fg_color #2a0a1b;
-@define-color insensitive_fg_color #b0b0b0;
-@define-color borders #3a3a3a;
+/* A darkened viewing booth: neutral greys with no tint, so the images hold the strong colour.
+   Azul marks what is chosen or in progress; pollen marks what is finished.
+   The accent lives here alone: the flowers and the compare line read it from `color`. */
+@define-color theme_bg_color #232323;
+@define-color theme_fg_color #ececec;
+@define-color theme_base_color #151515;
+@define-color theme_text_color #ececec;
+@define-color theme_selected_bg_color #0a6cff;
+@define-color theme_selected_fg_color #ffffff;
+@define-color insensitive_fg_color #7e7e7e;
+@define-color borders #303030;
 
 window {
-  --booth: #3d3d3d;
-  --bench: #525252;
-  --well: #2e2e2e;
-  --raised: #646464;
-  --chalk: #f4f4f4;
-  --ash: #cfcfcf;
-  --petal: #ff8fc7;
-  --petal-ink: #2a0a1b;
+  --booth: #1a1a1a;
+  --bench: #232323;
+  --well: #151515;
+  --raised: #363636;
+  --chalk: #ececec;
+  --ash: #ababab;
+  --accent: #0a6cff;
+  --accent-ink: #ffffff;
   --pollen: #ffc83d;
   background: var(--bench);
   color: var(--chalk);
   font-family: "Alegreya Sans", sans-serif;
-  font-size: 16px;
+  font-size: 14px;
   font-feature-settings: "lnum", "tnum";
 }
 
-headerbar { background: var(--bench); border: none; box-shadow: none; min-height: 48px; padding: 0 8px; }
+headerbar { background: var(--bench); border: none; box-shadow: none; min-height: 36px; padding: 0 4px; }
 
 button, dropdown > button, menubutton > button {
   background: var(--raised);
   color: var(--chalk);
   border: none;
   box-shadow: none;
-  border-radius: 6px;
-  padding: 5px 12px;
-  min-height: 24px;
+  border-radius: 5px;
+  padding: 2px 9px;
+  min-height: 22px;
+  min-width: 14px;
   text-shadow: none;
 }
-button:hover { background: #727272; }
-button:active, button:checked { background: var(--petal); color: var(--petal-ink); }
-button:disabled { background: #595959; color: #b0b0b0; }
+button:hover { background: #444444; }
+button:active, button:checked { background: var(--accent); color: var(--accent-ink); }
+button:disabled { background: #2b2b2b; color: #7e7e7e; }
+button.image-button { padding: 2px 6px; }
 button.quiet { background: none; }
 button.quiet:hover { background: var(--raised); }
-button.quiet:checked { background: var(--petal); }
-windowcontrols > button { background: none; padding: 4px; }
+button.quiet:checked { background: var(--accent); }
+headerbar windowcontrols { margin: 0; }
+headerbar windowcontrols > button { background: none; padding: 2px; margin: 0; }
+headerbar windowcontrols > button:hover { background: var(--raised); }
 
 button:focus-visible, dropdown > button:focus-visible, textview:focus-within, entry:focus-within,
 spinbutton:focus-within, .slot:focus-visible, .boxes:focus-visible, scale:focus-visible > trough {
-  outline: 2px solid var(--petal);
+  outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
-/* Modes read as words on the bench; the chosen one is underlined by a petal-coloured edge. */
-.modes > button { background: none; border-radius: 0; font-size: 18px; font-weight: 500; padding: 8px 14px 6px; color: var(--ash); border-bottom: 3px solid transparent; }
+/* Modes read as words on the bench; the chosen one is underlined in the accent. */
+.modes > button { background: none; border-radius: 0; font-size: 15px; font-weight: 500; padding: 5px 11px 3px; color: var(--ash); border-bottom: 2px solid transparent; }
 .modes > button:hover { color: var(--chalk); }
-.modes > button:checked { background: none; color: var(--chalk); border-bottom-color: var(--petal); }
+.modes > button:checked { background: none; color: var(--chalk); border-bottom-color: var(--accent); }
 
 .bench { background: var(--bench); }
-.bench-body { padding: 12px 20px 20px; }
-.bench-foot { padding: 12px 20px 16px; background: var(--bench); border-top: 1px solid #434343; }
+.bench-body { padding: 8px 12px 12px; }
+.bench-foot { padding: 8px 12px 8px; background: var(--bench); border-top: 1px solid #303030; }
 .booth { background: var(--booth); }
 
 .field-name { color: var(--ash); }
-.note { color: var(--ash); font-size: 15px; }
-.title { font-size: 22px; font-weight: 700; }
-.group-title { font-size: 18px; font-weight: 700; }
-.row-title { font-weight: 500; font-size: 17px; }
+.note { color: var(--ash); font-size: 13px; }
+.group-title { font-size: 16px; font-weight: 700; }
+.row-title { font-weight: 500; font-size: 15px; }
 
-textview, textview > text { background: var(--well); color: var(--chalk); caret-color: var(--petal); }
-.prompt { background: var(--well); border-radius: 6px; font-size: 17px; }
-entry, spinbutton { background: var(--well); color: var(--chalk); border: none; box-shadow: none; border-radius: 6px; min-height: 32px; }
-spinbutton > button { background: none; border-radius: 0; padding: 0 8px; }
-entry > text > placeholder, .placeholder { color: #a8a8a8; }
+textview, textview > text { background: var(--well); color: var(--chalk); caret-color: var(--accent); }
+.prompt { background: var(--well); border-radius: 5px; font-size: 15px; }
+entry, spinbutton { background: var(--well); color: var(--chalk); border: none; box-shadow: none; border-radius: 5px; min-height: 26px; padding-top: 0; padding-bottom: 0; }
+entry { padding-left: 8px; padding-right: 8px; }
+spinbutton > button { background: none; border-radius: 0; padding: 0 5px; }
+entry > text > placeholder, .placeholder { color: #8c8c8c; }
 
-scale > trough { background: var(--well); min-height: 6px; border-radius: 3px; border: none; }
-scale > trough > highlight { background: var(--petal); border-radius: 3px; border: none; margin: 0; }
-scale.horizontal > trough > slider { background: var(--chalk); border: none; box-shadow: none; min-width: 16px; min-height: 16px; margin: -5px; border-radius: 8px; }
+scale { padding: 4px 8px; }
+scale > trough { background: var(--well); min-height: 4px; border-radius: 2px; border: none; }
+scale > trough > highlight { background: var(--accent); border-radius: 2px; border: none; margin: 0; }
+scale.horizontal > trough > slider { background: var(--chalk); border: none; box-shadow: none; min-width: 12px; min-height: 12px; margin: -4px; border-radius: 6px; }
 scrollbar > range > trough > slider { margin: 0; }
-progressbar > trough { background: var(--well); min-height: 6px; border-radius: 3px; border: none; }
-progressbar > trough > progress { background: var(--petal); min-height: 6px; border-radius: 3px; border: none; }
+progressbar > trough { background: var(--well); min-height: 4px; border-radius: 2px; border: none; }
+progressbar > trough > progress { background: var(--accent); min-height: 4px; border-radius: 2px; border: none; }
+
+.flower, .viewer { color: var(--accent); }
+.generate .flower { color: var(--accent-ink); }
 
 /* The step flowers carry their own state, so the buttons under them stay bare. */
-.steps > button { background: none; padding: 6px 4px 4px; border-radius: 6px; color: var(--ash); }
-.steps > button:hover { background: #5c5c5c; color: var(--chalk); }
+.steps > button { background: none; padding: 3px 2px 2px; color: var(--ash); }
+.steps > button:hover { background: #2e2e2e; color: var(--chalk); }
 .steps > button:checked { background: none; color: var(--chalk); font-weight: 700; }
 
-.generate { background: var(--petal); color: var(--petal-ink); font-size: 18px; font-weight: 700; min-height: 40px; padding: 4px 16px; }
-.generate:hover { background: #ffa6d3; }
-.generate:active { background: #f27ab6; }
+.generate { background: var(--accent); color: var(--accent-ink); font-size: 16px; font-weight: 700; min-height: 30px; padding: 2px 12px; }
+.generate:hover { background: #0960e6; }
+.generate:active { background: #0853c7; }
 .generate:disabled { background: var(--raised); color: var(--ash); }
 
-.slot { background: var(--well); border: 2px dashed #7d7d7d; }
-.slot.filled { border: 2px solid var(--well); }
-.slot:drop(active), .zone:drop(active) { border-color: var(--petal); background: #4a3541; }
-.zones { background: alpha(#3d3d3d, 0.94); padding: 24px; }
-.zone { border: 2px dashed #a0a0a0; font-size: 20px; font-weight: 500; }
+.slot { background: var(--well); border: 1px dashed #5a5a5a; padding: 1px 8px; }
+.slot.filled { border: 1px solid var(--well); padding: 1px; }
+.slot:drop(active), .zone:drop(active) { border-color: var(--accent); background: #14294a; }
+.zones { background: var(--bench); padding: 5px; margin: 10px; border-radius: 7px; }
+.zone { border: 1px dashed #6a6a6a; border-radius: 4px; padding: 4px 10px; }
 
 .strip, .strip > row { background: var(--booth); }
-.strip { padding: 6px 8px; }
-.strip > row { padding: 4px; border-radius: 0; border-bottom: 3px solid transparent; }
-.strip > row:selected { background: none; border-bottom-color: var(--petal); }
+.strip { padding: 2px 6px; }
+.strip > row { padding: 3px; border-radius: 0; border-bottom: 2px solid transparent; }
+.strip > row:selected { background: none; border-bottom-color: var(--accent); }
 
 .boxes-list, .boxes-list > row { background: none; }
-.boxes-list > row { padding: 4px 0; }
-.boxes-list > row:drop(active) { border-top: 2px solid var(--petal); }
-.box-row { padding: 8px; background: #494949; border-left: 6px solid var(--well); }
-.box-row.chosen { background: #5f5f5f; }
+.boxes-list > row { padding: 1px 0; min-height: 0; }
+.boxes-list > row:drop(active) { border-top: 2px solid var(--accent); }
+.box-row { padding: 2px 3px; border-radius: 5px; }
+.box-row.chosen { background: var(--raised); }
+.box-row .prompt { font-size: 14px; }
 
-.problem { background: #5e3a34; color: var(--chalk); padding: 12px 20px; }
-.toast { background: var(--well); color: var(--chalk); padding: 10px 18px; border-radius: 6px; margin-bottom: 20px; }
+.problem { background: #4a2622; color: var(--chalk); padding: 8px 12px; }
+.toast { background: var(--raised); color: var(--chalk); padding: 7px 14px; border-radius: 5px; margin-bottom: 14px; }
 .done { color: var(--pollen); }
 
-popover > contents { background: var(--bench); color: var(--chalk); border: 1px solid #3a3a3a; border-radius: 6px; padding: 8px; }
+popover > contents { background: var(--bench); color: var(--chalk); border: 1px solid #3c3c3c; border-radius: 6px; padding: 5px; }
+popover.menu modelbutton { min-height: 24px; padding: 1px 8px; }
 popover.menu modelbutton:hover, dropdown listview > row:hover { background: var(--raised); }
-.code { font-family: monospace; font-size: 14px; }
+dropdown listview > row { padding: 3px 8px; min-height: 20px; }
+.code { font-family: monospace; font-size: 13px; }
