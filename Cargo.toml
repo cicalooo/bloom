@@ -3,7 +3,7 @@ name = "bloom"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Krea 2 and MOSS image workstation on a hidden ComfyUI"
+description = "Image workstation for Krea 2, MOSS, Ideogram, Flux 2 and Klein on a hidden ComfyUI"
 
 [dependencies]
 anyhow = "1"

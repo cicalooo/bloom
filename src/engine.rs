@@ -23,6 +23,8 @@ pub enum Event {
     Starting,
     Ready,
     Started { id: u64, recipe: Box<Recipe>, waiting: usize },
+    /// The model that writes captions has started (`true`), or handed over to the one that draws.
+    Writing { id: u64, on: bool },
     Step { id: u64, step: u32 },
     Preview { id: u64, image: Vec<u8> },
     Done { id: u64, path: PathBuf },
@@ -201,6 +203,9 @@ impl Engine {
                         continue;
                     }
                     match v["type"].as_str().unwrap_or_default() {
+                        "executing" if r.writes_caption() && (data["node"] == graph::CAPTION || data["node"] == graph::SAMPLER) => {
+                            self.tell(Event::Writing { id: job.id, on: data["node"] == graph::CAPTION });
+                        }
                         "progress" if data["node"] == graph::SAMPLER => {
                             self.tell(Event::Step { id: job.id, step: data["value"].as_u64().unwrap_or(0) as u32 });
                         }

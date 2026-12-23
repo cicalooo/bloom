@@ -29,6 +29,11 @@ impl Item {
             .collect()
     }
 
+    /// Where to accept a licence that Hugging Face asks for before it hands over the files.
+    pub fn terms(&self) -> Option<String> {
+        self.files.iter().find(|f| GATED.contains(&f.0)).map(|f| format!("https://huggingface.co/{}", f.0))
+    }
+
     pub fn missing(&self, lib: &Library) -> Vec<File> {
         self.files().into_iter().filter(|f| lib.find(f.folder, f.name()).is_none()).collect()
     }
@@ -43,12 +48,20 @@ const KREA: &str = "Comfy-Org/Krea-2";
 const MOSS: &str = "Comfy-Org/MOSS-Image";
 const EDIT: &str = "conradlocke/krea2-identity-edit";
 const KROMOSS: &str = "lodestones/Kromoss";
+const IDEOGRAM: &str = "ideogram-ai/Ideogram-4.6-dev-Comfy";
+const FLUX2: &str = "Comfy-Org/Flux-2-Dev";
+const KLEIN: &str = "black-forest-labs/FLUX.2-klein-9b-fp8";
+const KLEIN_BASE: &str = "black-forest-labs/FLUX.2-klein-base-9b-fp8";
+const GATED: [&str; 3] = [IDEOGRAM, KLEIN, KLEIN_BASE];
 
 type Row = (&'static str, &'static str, Folder, u64);
 const KREA_TEXT: Row = (KREA, "text_encoders/qwen3vl_4b_int8_convrot.safetensors", Folder::TextEncoders, 4860);
 const KREA_VAE: Row = (KREA, "vae/qwen_image_vae.safetensors", Folder::Vae, 254);
 const MOSS_TEXT: Row = (MOSS, "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors", Folder::TextEncoders, 7340);
 const MOSS_VAE: Row = (MOSS, "vae/flux2-vae_small.safetensors", Folder::Vae, 250);
+const FLUX2_VAE: Row = (MOSS, "vae/flux2-vae.safetensors", Folder::Vae, 336);
+const IDEOGRAM_TEXT: Row = ("Comfy-Org/Qwen3-VL", "text_encoders/qwen3vl_8b_int8_convrot.safetensors", Folder::TextEncoders, 9351);
+const KLEIN_TEXT: Row = ("Comfy-Org/Flux-2-Klein-9B", "split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors", Folder::TextEncoders, 8665);
 
 macro_rules! style {
     ($title:literal, $file:literal) => {
@@ -108,6 +121,66 @@ pub static GROUPS: &[Group] = &[
         ],
     },
     Group {
+        title: "Ideogram 4.6, for non-commercial use",
+        items: &[
+            Item {
+                title: "Ideogram 4.6",
+                about: "Creates and edits in 12 steps, with its own prompt writer",
+                files: &[
+                    (IDEOGRAM, "diffusion_models/ideogram_4.6_int8_convrot.safetensors", Folder::Models, 9588),
+                    IDEOGRAM_TEXT,
+                    FLUX2_VAE,
+                    (IDEOGRAM, "loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors", Folder::Loras, 840),
+                ],
+            },
+            Item {
+                title: "3-step adapter",
+                about: "Creates and edits in a quarter of the steps",
+                files: &[("lvladikov/Ideogram-4.6-dev-Distill-3steps-eDMD-LADD-LoRA", "ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors", Folder::Loras, 501)],
+            },
+            Item {
+                title: "Upscale adapter",
+                about: "Restores small, blurry or JPEG-damaged pictures at 4 MP and up",
+                files: &[("Mayradai/ID4.6_Upscale_lora", "ID4.6_Up_lora.safetensors", Folder::Loras, 100)],
+            },
+        ],
+    },
+    Group {
+        title: "Klein 9B, for non-commercial use",
+        items: &[
+            Item {
+                title: "Klein 9B",
+                about: "Creates and edits in 4 steps",
+                files: &[(KLEIN, "flux-2-klein-9b-fp8.safetensors", Folder::Models, 9433), KLEIN_TEXT, MOSS_VAE],
+            },
+            Item {
+                title: "Klein 9B Base",
+                about: "Slower and more varied, for 20 steps with a negative prompt",
+                files: &[(KLEIN_BASE, "flux-2-klein-base-9b-fp8.safetensors", Folder::Models, 9567), KLEIN_TEXT, MOSS_VAE],
+            },
+            Item {
+                title: "Anything to Real",
+                about: "A second way to turn drawings and 3D into photos. Convert works without it",
+                files: &[("WarmBloodAban/Flux2_Klein_Anything_to_Real_Characters", crate::styles::REAL_LORA, Folder::Loras, 166)],
+            },
+        ],
+    },
+    Group {
+        title: "Flux 2, for non-commercial use",
+        items: &[
+            Item {
+                title: "Flux 2 Turbo",
+                about: "Creates and edits in 8 steps. Needs about 48 GB of memory",
+                files: &[
+                    (FLUX2, "split_files/diffusion_models/flux2_dev_fp8mixed.safetensors", Folder::Models, 35456),
+                    (FLUX2, "split_files/text_encoders/mistral_3_small_flux2_fp4_mixed.safetensors", Folder::TextEncoders, 12276),
+                    FLUX2_VAE,
+                    (FLUX2, "split_files/loras/Flux2TurboComfyv2.safetensors", Folder::Loras, 2761),
+                ],
+            },
+        ],
+    },
+    Group {
         title: "Edit adapters for Krea 2",
         items: &[
             Item {
@@ -155,6 +228,9 @@ mod tests {
 
     #[test]
     fn every_recipe_can_be_downloaded() {
+        assert!(find(crate::styles::REAL_LORA).is_some());
+        let gated: Vec<&str> = GROUPS.iter().flat_map(|g| g.items).filter(|i| i.terms().is_some()).map(|i| i.title).collect();
+        assert_eq!(gated, ["Ideogram 4.6", "Klein 9B", "Klein 9B Base"]);
         for mode in Mode::ALL {
             for s in speeds(mode) {
                 for lora in EditLora::ALL {

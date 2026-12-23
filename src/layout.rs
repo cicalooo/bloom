@@ -1,4 +1,4 @@
-//! MOSS layout boxes and the JSON the model was trained to read.
+//! Layout boxes, and the JSON that MOSS and Ideogram were each trained to read.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -60,6 +60,16 @@ pub struct Layout {
     pub items: Vec<Item>,
     /// Summary fields bloom has no control for (`meta`, `canvas`), kept as pasted.
     pub summary: Map<String, Value>,
+    /// What is behind everything, which only Ideogram asks for.
+    pub background: String,
+    /// Ideogram's own style fields, kept as pasted.
+    pub style_description: Option<Value>,
+}
+
+/// A box as Ideogram reads it: top, left, bottom, right, on a grid of 1000 each way.
+pub fn ideogram_box(r: &Rect, width: u32, height: u32) -> [i32; 4] {
+    let grid = |v: i32, side: u32| (v as f64 * 1000.0 / side.max(1) as f64).round().clamp(0.0, 1000.0) as i32;
+    [grid(r.y0, height), grid(r.x0, width), grid(r.y1, height), grid(r.x1, width)]
 }
 
 impl Layout {
@@ -93,10 +103,75 @@ impl Layout {
         .to_string()
     }
 
+    /// Ideogram checks the order of the keys as well as their names.
+    pub fn to_ideogram(&self, caption: &str, width: u32, height: u32) -> String {
+        let caption = caption.trim();
+        let elements: Vec<Value> = self
+            .items
+            .iter()
+            .filter(|i| !i.hidden)
+            .map(|i| {
+                let bbox = ideogram_box(&i.rect, width, height);
+                match i.label {
+                    Label::Text => json!({ "type": "text", "bbox": bbox, "text": i.text, "desc": i.caption }),
+                    _ => json!({ "type": "obj", "bbox": bbox, "desc": i.caption }),
+                }
+            })
+            .collect();
+        let background = [self.background.trim(), caption, "Plain background"].into_iter().find(|t| !t.is_empty());
+        let mut out = Map::new();
+        if !caption.is_empty() {
+            out.insert("high_level_description".into(), caption.into());
+        }
+        if let Some(style) = &self.style_description {
+            out.insert("style_description".into(), style.clone());
+        }
+        out.insert("compositional_deconstruction".into(), json!({ "background": background, "elements": elements }));
+        Value::Object(out).to_string()
+    }
+
+    /// A background that only repeats the caption was filled in by `to_ideogram`, so it is left empty here.
+    fn from_ideogram(v: &Value, width: u32, height: u32) -> Result<(Layout, String)> {
+        let parts = &v["compositional_deconstruction"];
+        let mut caption = v["high_level_description"].as_str().unwrap_or_default().to_owned();
+        let background = parts["background"].as_str().unwrap_or_default();
+        let mut layout = Layout { style_description: v.get("style_description").cloned(), ..Layout::default() };
+        if background != caption && !(caption.is_empty() && background == "Plain background") {
+            layout.background = background.into();
+        }
+        for (n, e) in parts["elements"].as_array().context("The JSON has no \"elements\" list")?.iter().enumerate() {
+            let text = |k: &str| e[k].as_str().unwrap_or_default().to_owned();
+            if e.get("bbox").is_none() {
+                // Ideogram allows elements without a place. bloom has no box for those, so the words are kept.
+                caption = crate::styles::join(&caption, &text("desc"));
+                continue;
+            }
+            let b: Vec<f64> = e["bbox"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+            let [y0, x0, y1, x1] = b[..] else { bail!("Element {} needs four numbers in \"bbox\"", n + 1) };
+            let px = |v: f64, side: u32| (v * side as f64 / 1000.0).round() as i32;
+            let rect = Rect { x0: px(x0, width), y0: px(y0, height), x1: px(x1, width), y1: px(y1, height) };
+            // shortcut: an element's own `color_palette` is dropped, add a field if anyone pastes those.
+            layout.items.push(Item {
+                label: if e["type"] == "text" { Label::Text } else { Label::Object },
+                caption: text("desc"),
+                text: text("text"),
+                rect: rect.within(width as i32, height as i32),
+                ..Item::default()
+            });
+        }
+        Ok((layout, caption))
+    }
+
     /// Reads model prompts and MOSS's editable drafts (top-left `xyxy` with a canvas size).
     /// Returns the layout, the whole-picture caption, and the canvas size if the JSON names one.
     pub fn from_json(text: &str, width: u32, height: u32) -> Result<(Layout, String, (u32, u32))> {
         let v: Value = serde_json::from_str(text).context("This is not valid JSON")?;
+        if v.get("compositional_deconstruction").is_some() {
+            // Ideogram's format has no size of its own. Layouts bloom saved carry one alongside.
+            let side = |k: &str, open: u32| v[k].as_u64().map_or(open, |n| n as u32);
+            let (w, h) = (side("width", width), side("height", height));
+            return Layout::from_ideogram(&v, w, h).map(|(layout, caption)| (layout, caption, (w, h)));
+        }
         let size = |k: &str| v[k].as_u64().or_else(|| v["summary"][k].as_u64()).map(|n| n as u32);
         let (w, h) = (size("width").unwrap_or(width), size("height").unwrap_or(height));
         let centred = match v["bbox_coord_space"].as_str() {
@@ -135,10 +210,10 @@ impl Layout {
         }
         let mut summary = v["summary"].as_object().cloned().unwrap_or_default();
         let caption = summary.remove("caption").and_then(|c| c.as_str().map(str::to_owned)).unwrap_or_default();
-        Ok((Layout { items, summary }, caption, (w, h)))
+        Ok((Layout { items, summary, ..Layout::default() }, caption, (w, h)))
     }
 
-    /// MOSS never rescales boxes itself, so they follow the canvas here.
+    /// The models never rescale boxes themselves, so they follow the canvas here.
     pub fn rescale(&mut self, from: (u32, u32), to: (u32, u32)) {
         let sx = |v: i32| (v as i64 * to.0 as i64 / from.0.max(1) as i64) as i32;
         let sy = |v: i32| (v as i64 * to.1 as i64 / from.1.max(1) as i64) as i32;
@@ -251,5 +326,46 @@ mod tests {
         let mut l = sample();
         l.rescale((1024, 768), (2048, 1536));
         assert_eq!(l.items[0].rect, Rect { x0: 448, y0: 192, x1: 1600, y1: 1280 });
+    }
+
+    #[test]
+    fn ideogram_layouts_keep_the_key_order_and_come_back_the_same() {
+        let item = |label, caption: &str, text: &str, rect| Item { label, caption: caption.into(), text: text.into(), rect, ..Item::default() };
+        let layout = Layout {
+            items: vec![
+                item(Label::Object, "a red kite", "", Rect { x0: 100, y0: 0, x1: 500, y1: 256 }),
+                item(Label::Text, "white letters", "UP", Rect { x0: 0, y0: 256, x1: 1000, y1: 512 }),
+                Item { hidden: true, ..Item::default() },
+            ],
+            background: "a pale sky".into(),
+            ..Layout::default()
+        };
+        let json = layout.to_ideogram("a poster ", 1000, 512);
+        assert_eq!(
+            json,
+            r#"{"high_level_description":"a poster","compositional_deconstruction":{"background":"a pale sky","elements":[{"type":"obj","bbox":[0,100,500,500],"desc":"a red kite"},{"type":"text","bbox":[500,0,1000,1000],"text":"UP","desc":"white letters"}]}}"#
+        );
+        let (back, caption, size) = Layout::from_json(&json, 1000, 512).unwrap();
+        assert_eq!((caption.as_str(), size), ("a poster", (1000, 512)));
+        assert_eq!((&back.items[..], back.background.as_str()), (&layout.items[..2], "a pale sky"));
+
+        // With no background of its own the format still needs one, and reading it back leaves the field empty.
+        let bare = Layout { background: String::new(), ..layout };
+        let json = bare.to_ideogram("a poster", 1000, 512);
+        assert!(json.contains(r#""background":"a poster""#));
+        assert_eq!(Layout::from_json(&json, 1000, 512).unwrap().0.background, "");
+        assert!(bare.to_ideogram("", 1000, 512).starts_with(r#"{"compositional_deconstruction":{"background":"Plain background""#));
+    }
+
+    #[test]
+    fn pasted_ideogram_captions_lose_no_words() {
+        let json = r##"{"high_level_description":"A dog","style_description":{"aesthetics":"warm","lighting":"noon","photo":"50mm","medium":"photograph"},
+            "compositional_deconstruction":{"background":"a park","elements":[{"type":"obj","desc":"a red ball"},{"type":"obj","bbox":[100,100,900,2000],"desc":"the dog"}]}}"##;
+        let (l, caption, _) = Layout::from_json(json, 1000, 1000).unwrap();
+        assert_eq!(caption, "A dog. a red ball");
+        assert_eq!(l.items[0].rect, Rect { x0: 100, y0: 100, x1: 1000, y1: 900 });
+        assert!(l.to_ideogram(&caption, 1000, 1000).contains(r#""style_description":{"aesthetics":"warm","lighting":"noon","photo":"50mm""#));
+        assert!(!l.to_json(&caption, 1000, 1000).contains("photo"));
+        assert!(Layout::from_json(r#"{"compositional_deconstruction":{"elements":[{"type":"obj","bbox":[1,2]}]}}"#, 100, 100).is_err());
     }
 }

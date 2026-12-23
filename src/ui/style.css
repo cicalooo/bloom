@@ -132,3 +132,7 @@ popover.menu modelbutton { min-height: 24px; padding: 1px 8px; }
 popover.menu modelbutton:hover, dropdown listview > row:hover { background: var(--raised); }
 dropdown listview > row { padding: 3px 8px; min-height: 20px; }
 .code { font-family: monospace; font-size: 12px; }
+
+/* The way to a licence page: a line of text, so Download stays the one button in its row. */
+button.terms { background: none; color: #6ea6ff; padding: 0; min-height: 0; font-size: 12px; }
+button.terms:hover { background: none; text-decoration: underline; }

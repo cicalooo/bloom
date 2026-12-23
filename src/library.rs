@@ -1,6 +1,6 @@
 //! What is on disk, and which model family each file belongs to.
 use crate::graph::Files;
-use crate::recipe::{Mode, Recipe};
+use crate::recipe::{MAGIC_LORA, Mode, Model, Recipe, Task};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
 use std::io::Read;
@@ -39,28 +39,11 @@ impl Folder {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Family {
-    Krea,
-    Moss,
-    Other,
-}
-
-impl Family {
-    pub fn fits(self, mode: Mode) -> bool {
-        match self {
-            Family::Krea => mode != Mode::Moss,
-            Family::Moss => mode == Mode::Moss,
-            Family::Other => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LoraRole {
     Style,
     /// Few-step adapters; the step flowers manage these.
     Speed,
-    /// Edit adapters; the Edit bench manages these.
+    /// What a task cannot do without: edit adapters, the upscaler, the caption writer. Their benches manage these.
     Edit,
 }
 
@@ -70,7 +53,8 @@ pub struct Entry {
     /// Relative to its folder, the way ComfyUI lists it.
     pub name: String,
     pub path: PathBuf,
-    pub family: Family,
+    /// `None` when bloom can't tell, or it belongs to a model bloom doesn't run.
+    pub family: Option<Model>,
     pub role: LoraRole,
     pub bytes: u64,
 }
@@ -116,25 +100,27 @@ impl Library {
     }
 
     pub fn models(&self, mode: Mode) -> impl Iterator<Item = &Entry> {
-        self.entries.iter().filter(move |e| e.folder == Folder::Models && e.family.fits(mode))
+        self.entries.iter().filter(move |e| e.folder == Folder::Models && e.family == Some(mode.model()))
     }
 
-    /// The text encoder or VAE a mode uses unless told otherwise. Any precision of the right encoder
+    /// The text encoder or VAE a model uses unless told otherwise. Any precision of the right encoder
     /// will do, and with none on disk this is the one bloom downloads.
-    pub fn default_file(&self, folder: Folder, mode: Mode) -> String {
+    pub fn default_file(&self, folder: Folder, model: Model) -> String {
         let (wanted, stem) = match folder {
-            Folder::TextEncoders => (mode.text_encoder(), if mode == Mode::Moss { "qwen3.5_9b" } else { "qwen3vl_4b" }),
-            _ => (mode.vae(), mode.vae()),
+            Folder::TextEncoders => (model.text_encoder(), model.text_encoder_stem()),
+            _ => (model.vae(), model.vae()),
         };
         let other = || self.entries.iter().find(|e| e.folder == folder && e.file_name().starts_with(stem));
         self.find(folder, wanted).or_else(other).map_or_else(|| wanted.to_owned(), |e| e.name.clone())
     }
 
-    /// The default first, then everything else in that folder except the other model's own file.
-    pub fn choices(&self, folder: Folder, mode: Mode) -> Vec<String> {
-        let own = self.default_file(folder, mode);
-        let not = self.default_file(folder, if mode == Mode::Moss { Mode::Krea } else { Mode::Moss });
-        let rest = self.entries.iter().filter(|e| e.folder == folder && e.name != own && e.name != not).map(|e| e.name.clone());
+    /// The default first, then everything else in that folder except what only other models can use.
+    pub fn choices(&self, folder: Folder, model: Model) -> Vec<String> {
+        let own = self.default_file(folder, model);
+        // Every model but Krea 2 reads the same kind of VAE, so those can stand in for each other.
+        let foreign = |m: &Model| folder == Folder::TextEncoders || (*m == Model::Krea) != (model == Model::Krea);
+        let not: Vec<String> = Model::ALL.into_iter().filter(|m| *m != model && foreign(m)).map(|m| self.default_file(folder, m)).collect();
+        let rest = self.entries.iter().filter(|e| e.folder == folder && e.name != own && !not.contains(&e.name)).map(|e| e.name.clone());
         std::iter::once(own.clone()).chain(rest).collect()
     }
 
@@ -155,7 +141,7 @@ impl Library {
         let model = get(Folder::Models, &r.model);
         let mut part = |folder, chosen: &Option<String>| match chosen {
             Some(name) => get(folder, name),
-            None => get(folder, &self.default_file(folder, r.mode)),
+            None => get(folder, &self.default_file(folder, r.mode.model())),
         };
         let text_encoder = part(Folder::TextEncoders, &r.text_encoder);
         let vae = part(Folder::Vae, &r.vae);
@@ -163,16 +149,21 @@ impl Library {
         for l in r.loras.iter().filter(|l| l.on) {
             get(Folder::Loras, &l.name);
         }
-        let edit_lora = (r.mode == Mode::Edit).then(|| {
-            let lora = r.edit.lora;
-            let found = self.entries.iter().find(|e| e.folder == Folder::Loras && lora.matches(e.file_name()));
-            if found.is_none() {
-                missing.push(format!("{}.safetensors", lora.stem()));
-            }
-            found.map(|e| e.name.clone()).unwrap_or_default()
-        });
+        let magic_lora = r.writes_caption().then(|| get(Folder::Loras, MAGIC_LORA));
+        let edit_lora = match r.mode.task() {
+            Task::Create => None,
+            Task::Upscale => r.task_lora().map(|n| get(Folder::Loras, n)),
+            // Krea 2's edit adapters come in several ranks, and any of them will do.
+            Task::Edit => r.task_lora().map(|stem| {
+                let found = self.entries.iter().find(|e| e.folder == Folder::Loras && r.edit.lora.matches(e.file_name()));
+                if found.is_none() {
+                    missing.push(format!("{stem}.safetensors"));
+                }
+                found.map(|e| e.name.clone()).unwrap_or_default()
+            }),
+        };
         if missing.is_empty() {
-            Ok(Files { model, text_encoder, vae, speed_lora, edit_lora })
+            Ok(Files { model, text_encoder, vae, speed_lora, edit_lora, magic_lora })
         } else {
             Err(missing)
         }
@@ -231,28 +222,48 @@ pub fn header(path: &Path) -> Result<Map<String, Value>> {
 }
 
 fn is_lora(header: &Map<String, Value>) -> bool {
-    header.keys().any(|k| k.contains(".lora_") || k.contains("lora_down") || k.contains("lora_A"))
+    header.keys().any(|k| [".lora_", "lora_down", "lora_A", ".lokr_"].iter().any(|s| k.contains(s)))
 }
 
-/// Same tells ComfyUI's own model detection uses, plus the layer names LoRAs carry.
-fn family(header: &Map<String, Value>) -> Family {
+/// Same tells ComfyUI's own model detection uses, plus the layer names and widths LoRAs carry.
+fn family(header: &Map<String, Value>) -> Option<Model> {
     let has = |s: &str| header.keys().any(|k| k.contains(s));
     if has("txtfusion.") || has(".attn.gate") || has(".ff.gate") {
-        Family::Krea
+        Some(Model::Krea)
     } else if has("shared_block_modulation") || has("layers.0.proj.") {
-        Family::Moss
+        Some(Model::Moss)
+    } else if has("ref_latent_proj") || (is_lora(header) && width(header, &[".attention.qkv.", ".attention.to_q."]) == Some(4608)) {
+        // Ideogram 4.0 has the same layers without the reference input, and can't edit.
+        Some(Model::Ideogram)
     } else {
-        Family::Other
+        // Flux 1 and Klein 4B share these names too, and are 3072 wide.
+        match width(header, &[".linear1.", ".img_attn.qkv.", ".attn.to_q."]) {
+            Some(6144) => Some(Model::Flux2),
+            Some(4096) => Some(Model::Klein),
+            _ => None,
+        }
     }
+}
+
+/// How many values the first of these layers reads, from its own weight or from the LoRA half that sees its input.
+fn width(header: &Map<String, Value>, layers: &[&str]) -> Option<u64> {
+    let reads = |t: &Value| t["shape"][1].as_u64();
+    header.iter().filter(|(k, _)| layers.iter().any(|l| k.contains(l))).find_map(|(k, t)| {
+        if let Some(layer) = k.strip_suffix("lokr_w2") {
+            return Some(reads(t)? * reads(header.get(&format!("{layer}lokr_w1"))?)?);
+        }
+        let output_half = k.contains("lora_B") || k.contains("lora_up");
+        (k.ends_with("weight") && !output_half).then(|| reads(t)).flatten()
+    })
 }
 
 fn role(name: &str) -> LoraRole {
     let n = name.to_lowercase();
     // "4step", "8-steps": a bare "step" would also catch style names such as "footsteps".
     let counted = n.match_indices("step").any(|(i, _)| n[..i].trim_end_matches(['-', '_', ' ']).ends_with(|c: char| c.is_ascii_digit()));
-    if counted || ["dmd", "distill", "turbo_lora", "turbo-lora"].iter().any(|s| n.contains(s)) {
+    if counted || ["dmd", "distill", "turbo_lora", "turbo-lora", "flux2turbo"].iter().any(|s| n.contains(s)) {
         LoraRole::Speed
-    } else if n.contains("identity_edit") || n.contains("general_edit") || n.contains("edit_lora") {
+    } else if n.contains("identity_edit") || n.contains("general_edit") || n.contains("edit_lora") || n.contains("magic_prompt") || n.contains("id4.6_up_lora") {
         LoraRole::Edit
     } else {
         LoraRole::Style
@@ -265,7 +276,7 @@ pub fn import(path: &Path) -> Result<Folder> {
     let has = |s: &str| h.keys().any(|k| k.contains(s));
     let folder = if is_lora(&h) {
         Folder::Loras
-    } else if family(&h) != Family::Other {
+    } else if family(&h).is_some() {
         Folder::Models
     } else if has("decoder.") && has("encoder.") && !has("model.layers.") {
         Folder::Vae
@@ -297,12 +308,30 @@ mod tests {
     #[test]
     fn families_from_real_key_names() {
         for k in ["transformer.transformer_blocks.19.ff.gate.lora_A.weight", "diffusion_model.blocks.0.attn.gate.lora_down.weight", "txtfusion.projector.weight"] {
-            assert_eq!(family(&keys(&[k])), Family::Krea, "{k}");
+            assert_eq!(family(&keys(&[k])), Some(Model::Krea), "{k}");
         }
         for k in ["diffusion_model.layers.0.proj.ffn_down.alpha", "layers.0.proj.ffn_down.lora_A", "shared_block_modulation.weight"] {
-            assert_eq!(family(&keys(&[k])), Family::Moss, "{k}");
+            assert_eq!(family(&keys(&[k])), Some(Model::Moss), "{k}");
         }
-        assert_eq!(family(&keys(&["model.layers.0.self_attn.q_proj.weight"])), Family::Other);
+        assert_eq!(family(&keys(&["model.layers.0.self_attn.q_proj.weight"])), None);
+    }
+
+    /// Names and shapes read from the published files.
+    #[test]
+    fn newer_families_are_told_apart_by_width() {
+        let of = |tensors: &[(&str, [u64; 2])]| family(&tensors.iter().map(|(k, s)| (k.to_string(), serde_json::json!({ "shape": s }))).collect());
+        assert_eq!(of(&[("single_blocks.0.linear1.weight", [55296, 6144])]), Some(Model::Flux2));
+        assert_eq!(of(&[("single_blocks.0.linear1.weight", [36864, 4096])]), Some(Model::Klein));
+        assert_eq!(of(&[("single_blocks.0.linear1.weight", [21504, 3072])]), None, "Flux 1");
+        assert_eq!(of(&[("diffusion_model.single_blocks.0.linear1.lora_B.weight", [55296, 256]), ("diffusion_model.single_blocks.0.linear1.lora_A.weight", [256, 6144])]), Some(Model::Flux2));
+        assert_eq!(of(&[("diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight", [32, 4096])]), Some(Model::Klein));
+        let lokr = [("diffusion_model.double_blocks.0.img_attn.qkv.lokr_w1", [4, 4]), ("diffusion_model.double_blocks.0.img_attn.qkv.lokr_w2", [3072, 1024])];
+        assert_eq!(of(&lokr), Some(Model::Klein));
+        assert!(is_lora(&keys(&[lokr[0].0])), "a LoKr goes with the LoRAs");
+        assert_eq!(of(&[("ref_latent_proj.weight", [4608, 512]), ("layers.0.attention.qkv.weight", [13824, 4608])]), Some(Model::Ideogram));
+        assert_eq!(of(&[("layers.0.attention.qkv.weight", [13824, 4608])]), None, "Ideogram 4.0");
+        assert_eq!(of(&[("diffusion_model.layers.18.attention.qkv.lora_A.weight", [32, 4608])]), Some(Model::Ideogram));
+        assert_eq!(of(&[("transformer.layers.0.attention.to_q.lora_A.weight", [32, 4608])]), Some(Model::Ideogram));
     }
 
     #[test]
@@ -310,6 +339,10 @@ mod tests {
         assert_eq!(role("krea2_turbo_4step_rank_64_lora_comfyui.safetensors"), LoraRole::Speed);
         assert_eq!(role("opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors"), LoraRole::Speed);
         assert_eq!(role("Krea2/krea2_identity_edit_v1_2_r64.safetensors"), LoraRole::Edit);
+        assert_eq!(role("Flux2TurboComfyv2.safetensors"), LoraRole::Speed);
+        assert_eq!(role("ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors"), LoraRole::Speed);
+        assert_eq!((role(MAGIC_LORA), role(crate::recipe::UPSCALE_LORA)), (LoraRole::Edit, LoraRole::Edit));
+        assert_eq!(role(crate::styles::REAL_LORA), LoraRole::Style);
         assert_eq!(role("krea2_darkbrush.safetensors"), LoraRole::Style);
         assert_eq!(role("footsteps_in_snow.safetensors"), LoraRole::Style);
     }
@@ -334,8 +367,11 @@ mod tests {
         assert_ne!(before, snapshot(roots));
         let lib = Library::scan(roots);
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(lib.choices(Folder::Vae, Mode::Moss), ["flux2-vae_small.safetensors", "mine.safetensors"]);
-        assert_eq!(lib.default_file(Folder::TextEncoders, Mode::Moss), "qwen3.5_9b_fp8.safetensors");
+        assert_eq!(lib.choices(Folder::Vae, Model::Moss), ["flux2-vae_small.safetensors", "mine.safetensors"]);
+        assert_eq!(lib.choices(Folder::Vae, Model::Flux2), ["flux2-vae.safetensors", "flux2-vae_small.safetensors", "mine.safetensors"]);
+        assert_eq!(lib.choices(Folder::Vae, Model::Krea), ["qwen_image_vae.safetensors", "mine.safetensors"]);
+        assert_eq!(lib.default_file(Folder::TextEncoders, Model::Moss), "qwen3.5_9b_fp8.safetensors");
+        assert_eq!(lib.choices(Folder::TextEncoders, Model::Klein), ["qwen_3_8b_fp8mixed.safetensors"]);
         let r = Recipe { vae: Some("gone.safetensors".into()), ..Recipe::new(Mode::Moss) };
         let missing = lib.resolve(&r).unwrap_err();
         assert!(missing.contains(&"gone.safetensors".to_owned()) && !missing.iter().any(|m| m.contains("qwen")), "{missing:?}");

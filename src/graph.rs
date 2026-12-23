@@ -1,6 +1,6 @@
 //! Turns a recipe into the node graph ComfyUI runs.
-//! Wiring follows Comfy's published Krea 2 and MOSS workflows and the Krea2Edit pack's own.
-use crate::recipe::{EditNodes, Mode, PLACEMENTS, Recipe};
+//! Wiring follows Comfy's published workflows, the Krea2Edit pack's own, and the upscale LoRA's own.
+use crate::recipe::{EditNodes, Mode, Model, PLACEMENTS, Recipe, Task, fit};
 use serde_json::{Map, Value, json};
 
 /// Model files as ComfyUI names them, which can include a subfolder.
@@ -10,10 +10,13 @@ pub struct Files {
     pub text_encoder: String,
     pub vae: String,
     pub speed_lora: Option<String>,
+    /// The LoRA the task itself needs: a Krea 2 edit adapter, or the upscaler.
     pub edit_lora: Option<String>,
+    pub magic_lora: Option<String>,
 }
 
 pub const SAMPLER: &str = "sampler";
+pub const CAPTION: &str = "caption";
 pub const RESULT: &str = "result";
 
 /// `images` are the uploaded names of `r.sources`, in order.
@@ -25,12 +28,19 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
     };
 
     let moss = r.mode == Mode::Moss;
-    let clip_type = if moss { "moss_image" } else { "krea2" };
+    let clip_type = match r.mode.model() {
+        Model::Krea => "krea2",
+        Model::Moss => "moss_image",
+        Model::Ideogram => "ideogram4",
+        Model::Flux2 | Model::Klein => "flux2",
+    };
     let clip = add("clip", "CLIPLoader", json!({ "clip_name": f.text_encoder, "type": clip_type, "device": "default" }));
     let vae = add("vae", "VAELoader", json!({ "vae_name": f.vae }));
 
-    let mut model = add("model", "UNETLoader", json!({ "unet_name": f.model, "weight_dtype": "default" }));
-    let fixed = f.speed_lora.iter().chain(&f.edit_lora).map(|name| (name, 1.0));
+    let plain = add("model", "UNETLoader", json!({ "unet_name": f.model, "weight_dtype": "default" }));
+    let mut model = plain.clone();
+    let hold = if r.mode.task() == Task::Upscale { r.upscale.strength } else { 1.0 };
+    let fixed = f.speed_lora.iter().map(|name| (name, 1.0)).chain(f.edit_lora.iter().map(|name| (name, hold)));
     let chosen = r.loras.iter().filter(|l| l.on && l.strength != 0.0).map(|l| (&l.name, l.strength));
     for (n, (name, strength)) in fixed.chain(chosen).enumerate() {
         let inputs = json!({ "model": model, "lora_name": name, "strength_model": strength });
@@ -40,6 +50,12 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
         model = add("skip_layer", "SkipLayerGuidanceDiTSimple", json!({
             "model": model, "double_layers": "", "single_layers": "22", "start_percent": 0.0, "end_percent": 0.5,
         }));
+    }
+
+    if !matches!(r.mode.model(), Model::Krea | Model::Moss) {
+        let image = custom(r, f, images, &mut add, Loaded { plain, model, clip, vae });
+        add(RESULT, "PreviewImage", json!({ "images": image }));
+        return Value::Object(g);
     }
 
     let empty = if moss { "EmptyFlux2LatentImage" } else { "EmptySD3LatentImage" };
@@ -124,11 +140,139 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
     Value::Object(g)
 }
 
+struct Loaded {
+    /// The model before any LoRA.
+    plain: Value,
+    model: Value,
+    clip: Value,
+    vae: Value,
+}
+
+/// Ideogram, Flux 2 and Klein: each has its own schedule and guider, so none of them fit `KSampler`.
+fn custom(r: &Recipe, f: &Files, images: &[String], add: &mut impl FnMut(&str, &str, Value) -> Value, on: Loaded) -> Value {
+    let Loaded { plain, model, clip, vae } = on;
+    let ideogram = r.mode.model() == Model::Ideogram;
+    let task = r.mode.task();
+    let sources = &r.sources[..images.len().min(r.sources.len()).min(2)];
+    let loaded: Vec<Value> = (0..sources.len()).map(|n| add(&format!("source{n}"), "LoadImage", json!({ "image": images[n] }))).collect();
+    let resized = |image: &Value, (w, h): (u32, u32)| json!({ "image": image, "upscale_method": "lanczos", "width": w, "height": h, "crop": "center" });
+
+    let text = if r.writes_caption() {
+        let lora = f.magic_lora.clone().unwrap_or_default();
+        // Its second output is the text encoder. The model passes through at strength 0, untouched.
+        add("magic", "LoraLoader", json!({ "model": plain, "clip": clip, "lora_name": lora, "strength_model": 0.0, "strength_clip": 1.0 }));
+        let mut ask = json!({
+            "clip": ["magic", 1], "prompt": r.model_prompt(), "width": r.width, "height": r.height, "seed": r.seed,
+            "max_length": 8192, "temperature": 0.7, "top_k": 20, "top_p": 0.8,
+        });
+        if task == Task::Edit {
+            for (n, image) in loaded.iter().enumerate() {
+                ask[format!("images.image{}", n + 1)] = image.clone();
+            }
+        }
+        add(CAPTION, "Ideogram46MagicPrompt", ask)
+    } else {
+        r.model_prompt().into()
+    };
+    let mut positive = add("text", "CLIPTextEncode", json!({ "clip": clip, "text": text }));
+    let mut negative = None;
+    match r.mode.model() {
+        Model::Flux2 => positive = add("positive", "FluxGuidance", json!({ "conditioning": positive, "guidance": r.cfg })),
+        Model::Klein if r.cfg > 1.0 => negative = Some(add("negative", "CLIPTextEncode", json!({ "clip": clip, "text": r.model_negative() }))),
+        Model::Klein => negative = Some(add("negative", "ConditioningZeroOut", json!({ "conditioning": positive }))),
+        _ => {}
+    }
+
+    // The schedule leans on the size. The upscale LoRA was tested with its input's size here, not its output's.
+    let (mut w, mut h) = (r.width, r.height);
+    match task {
+        Task::Upscale => {
+            (w, h) = fit(&sources[0], 64.0, 8, 8);
+            let even = add("fit0", "ImageScale", resized(&loaded[0], (w, h)));
+            positive = add("reference", "ReferenceMultiLatent", json!({
+                "positive": positive, "vae": vae, "resolution": "resize", "resolution.megapixels": 1.0, "images.image0": even,
+            }));
+        }
+        Task::Edit => {
+            let mut fitted = vec![];
+            for (n, src) in sources.iter().enumerate() {
+                // The picture being edited goes in at the output's size, so the two line up.
+                let size = match n {
+                    0 if r.edit.match_source => (r.width, r.height),
+                    _ if ideogram => fit(src, 2.0, 32, 256),
+                    _ => fit(src, 1.0, 16, 256),
+                };
+                fitted.push(add(&format!("fit{n}"), "ImageScale", resized(&loaded[n], size)));
+            }
+            if ideogram {
+                let mut refs = json!({ "positive": positive, "vae": vae, "resolution": "keep resolution" });
+                for (n, image) in fitted.iter().enumerate() {
+                    refs[format!("images.image{n}")] = image.clone();
+                }
+                positive = add("reference", "ReferenceMultiLatent", refs);
+            } else {
+                for (n, image) in fitted.iter().enumerate() {
+                    let latent = add(&format!("encoded{n}"), "VAEEncode", json!({ "pixels": image, "vae": vae }));
+                    positive = add(&format!("reference{n}"), "ReferenceLatent", json!({ "conditioning": positive, "latent": latent }));
+                    negative = negative.map(|c| add(&format!("negative{n}"), "ReferenceLatent", json!({ "conditioning": c, "latent": latent })));
+                }
+            }
+        }
+        Task::Create => {}
+    }
+
+    let start = (task == Task::Create).then(|| loaded.first()).flatten();
+    let latent = match start {
+        Some(image) => {
+            let fitted = add("start_fit", "ImageScale", resized(image, (r.width, r.height)));
+            add("latent", "VAEEncode", json!({ "pixels": fitted, "vae": vae }))
+        }
+        None => add("latent", "EmptyFlux2LatentImage", json!({ "width": r.width, "height": r.height, "batch_size": 1 })),
+    };
+    // From a start image, a longer schedule is made and only its last steps run, as `KSampler` does.
+    let (total, run) = match start {
+        Some(_) if r.steps as f64 / r.change <= MOST_STEPS => ((r.steps as f64 / r.change) as u32, r.steps),
+        Some(_) => (MOST_STEPS as u32, (MOST_STEPS * r.change).round() as u32),
+        None => (r.steps, r.steps),
+    };
+    let mut sigmas = if ideogram {
+        add("schedule", "Ideogram4Scheduler", json!({
+            "steps": total, "width": w.clamp(256, 8192), "height": h.clamp(256, 8192), "mu": 1.25, "std": 2.25, "alpha": 0.25,
+        }))
+    } else {
+        add("schedule", "Flux2Scheduler", json!({ "steps": total, "width": w, "height": h }))
+    };
+    if total > run {
+        add("late", "SplitSigmas", json!({ "sigmas": sigmas, "step": total - run }));
+        sigmas = json!(["late", 1]);
+    }
+
+    let guider = match negative {
+        Some(negative) => add("guider", "CFGGuider", json!({ "model": model, "positive": positive, "negative": negative, "cfg": r.cfg })),
+        None => add("guider", "BasicGuider", json!({ "model": model, "conditioning": positive })),
+    };
+    let noise = add("noise", "RandomNoise", json!({ "noise_seed": r.seed }));
+    let method = add("method", "KSamplerSelect", json!({ "sampler_name": r.sampler }));
+    let sampled = add(SAMPLER, "SamplerCustomAdvanced", json!({
+        "noise": noise, "guider": guider, "sampler": method, "sigmas": sigmas, "latent_image": latent,
+    }));
+    let image = add("decoded", "VAEDecode", json!({ "samples": sampled, "vae": vae }));
+    if !r.snaps_back() {
+        return image;
+    }
+    add("snapback", "Ideogram46Snapback", json!({
+        "image": image, "reference": loaded[0], "change_threshold": 15.0, "blur": 8.0, "feather": 60.0, "shade_match": true,
+    }))
+}
+
+/// The longest schedule Ideogram's scheduler accepts.
+const MOST_STEPS: f64 = 200.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::layout::{Item, Rect};
-    use crate::recipe::{EditLora, LoraUse, Source, speeds};
+    use crate::recipe::{EditLora, LoraUse, MAGIC_LORA, Source, UPSCALE_LORA, speeds};
 
     fn nodes() -> Value {
         serde_json::from_str(include_str!("../tests/fixtures/nodes.json")).unwrap()
@@ -137,10 +281,11 @@ mod tests {
     fn files(r: &Recipe) -> Files {
         Files {
             model: r.model.clone(),
-            text_encoder: r.mode.text_encoder().into(),
-            vae: r.mode.vae().into(),
+            text_encoder: r.mode.model().text_encoder().into(),
+            vae: r.mode.model().vae().into(),
             speed_lora: r.speed_lora.clone(),
-            edit_lora: (r.mode == Mode::Edit).then(|| r.edit.lora.stem().to_owned()),
+            edit_lora: r.task_lora().map(str::to_owned),
+            magic_lora: r.writes_caption().then(|| MAGIC_LORA.to_owned()),
         }
     }
 
@@ -169,6 +314,7 @@ mod tests {
                             assert!(options.contains(value), "{id}.{name} cannot be {s}");
                         }
                     }
+                    Value::Bool(_) => assert_eq!(ty, "BOOLEAN", "{id}.{name}"),
                     Value::Number(n) => {
                         let n = n.as_f64().unwrap();
                         assert!(ty == "INT" || ty == "FLOAT", "{id}.{name}");
@@ -245,5 +391,107 @@ mod tests {
         let mut g = build(&r, &files(&r), &["up.png".to_owned()]);
         g["edit"]["class_type"] = EditNodes::Legacy.patch().into();
         check(&g, &nodes());
+    }
+
+    /// Every way to run the three newer models, with `count` pictures each.
+    fn each(mode: Mode, counts: &[usize], mut look: impl FnMut(&Recipe, usize, &Value)) {
+        for s in speeds(mode) {
+            for &count in counts {
+                let mut r = Recipe::new(mode);
+                r.set_speed(s);
+                r.prompt = "tulips".into();
+                r.loras = vec![LoraUse { name: "a.safetensors".into(), strength: 0.8, on: true }];
+                r.sources = vec![source(); count];
+                r.follow_source();
+                let g = build(&r, &files(&r), &vec!["up.png".to_owned(); count]);
+                check(&g, &nodes());
+                assert_eq!(g[SAMPLER]["class_type"], "SamplerCustomAdvanced");
+                look(&r, count, &g);
+            }
+        }
+    }
+
+    #[test]
+    fn newer_models_create_and_start_from_an_image() {
+        for mode in [Mode::Ideogram, Mode::Flux2, Mode::Klein] {
+            each(mode, &[0, 1], |r, count, g| {
+                assert_eq!(g.get("late").is_some(), count == 1, "{mode:?}");
+                if count == 1 {
+                    let (total, skip) = (g["schedule"]["inputs"]["steps"].as_u64().unwrap(), g["late"]["inputs"]["step"].as_u64().unwrap());
+                    assert_eq!(total - skip, r.steps as u64);
+                    assert_eq!(total, (r.steps as f64 / r.change) as u64);
+                    assert_eq!(g[SAMPLER]["inputs"]["sigmas"], json!(["late", 1]));
+                }
+                assert_eq!(g["guider"]["class_type"] == "CFGGuider", mode == Mode::Klein);
+                assert_eq!(g.get("positive").is_some(), mode == Mode::Flux2);
+                assert!(!g.to_string().contains("ReferenceLatent") && g.get("snapback").is_none());
+            });
+        }
+        // A long run barely changed from its start image would ask for more steps than the schedule has.
+        let mut r = Recipe { steps: 150, change: 0.1, sources: vec![source()], ..Recipe::new(Mode::Ideogram) };
+        r.follow_source();
+        let g = build(&r, &files(&r), &["up.png".to_owned()]);
+        check(&g, &nodes());
+        assert_eq!((&g["schedule"]["inputs"]["steps"], &g["late"]["inputs"]["step"]), (&json!(200), &json!(180)));
+    }
+
+    #[test]
+    fn newer_models_edit_with_one_or_two_pictures() {
+        for mode in [Mode::IdeogramEdit, Mode::Flux2Edit, Mode::KleinEdit] {
+            each(mode, &[1, 2], |r, count, g| {
+                assert_eq!(g["fit0"]["inputs"]["width"], r.width);
+                assert_eq!(g.get("fit1").is_some(), count == 2);
+                assert!(g.get("late").is_none() && !g.to_string().contains("Krea2Edit"));
+                if mode == Mode::IdeogramEdit {
+                    assert_eq!(g["reference"]["inputs"].get("images.image1").is_some(), count == 2);
+                    assert_eq!(g[CAPTION]["inputs"].get("images.image2").is_some(), count == 2);
+                    assert_eq!(g[RESULT]["inputs"]["images"], json!(["snapback", 0]));
+                    assert_eq!(g["snapback"]["inputs"]["reference"], json!(["source0", 0]));
+                } else {
+                    let last = format!("reference{}", count - 1);
+                    let end = if mode == Mode::KleinEdit { "positive" } else { "conditioning" };
+                    assert_eq!(g["guider"]["inputs"][end], json!([last, 0]));
+                    assert_eq!(g.get("negative0").is_some(), mode == Mode::KleinEdit);
+                }
+            });
+        }
+        let mut r = Recipe { sources: vec![source()], ..Recipe::new(Mode::IdeogramEdit) };
+        r.edit.match_source = false;
+        let g = build(&r, &files(&r), &["up.png".to_owned()]);
+        check(&g, &nodes());
+        assert!(g.get("snapback").is_none(), "another shape cannot line up with the picture");
+    }
+
+    #[test]
+    fn the_magic_prompt_lora_only_ever_reaches_the_caption() {
+        each(Mode::Ideogram, &[0], |_, _, g| {
+            assert_eq!(g["text"]["inputs"], json!({ "clip": ["clip", 0], "text": [CAPTION, 0] }));
+            assert_eq!(g[CAPTION]["inputs"]["clip"], json!(["magic", 1]));
+            assert_eq!(g["magic"]["inputs"]["strength_model"], 0.0);
+            assert_eq!(g["lora0"]["inputs"]["model"], json!(["model", 0]));
+        });
+        let mut r = Recipe { prompt: "tulips".into(), ..Recipe::new(Mode::Ideogram) };
+        r.layout.items.push(Item { rect: Rect { x0: 0, y0: 0, x1: 512, y1: 512 }, ..Item::default() });
+        let g = build(&r, &files(&r), &[]);
+        check(&g, &nodes());
+        assert!(g.get("magic").is_none() && g["text"]["inputs"]["text"].as_str().unwrap().contains(r#""bbox":[0,0,500,500]"#));
+    }
+
+    /// Settings from the LoRA's card and its published workflow.
+    #[test]
+    fn upscales_follow_the_published_workflow() {
+        let small = Source { path: "a.png".into(), width: 514, height: 387 };
+        let mut r = Recipe { prompt: "left over".into(), sources: vec![small], ..Recipe::new(Mode::IdeogramUpscale) };
+        r.upscale.strength = 0.8;
+        r.follow_source();
+        let g = build(&r, &files(&r), &["up.png".to_owned()]);
+        check(&g, &nodes());
+        assert_eq!((&g["lora0"]["inputs"]["lora_name"], &g["lora0"]["inputs"]["strength_model"]), (&json!(UPSCALE_LORA), &json!(0.8)));
+        assert!(g["text"]["inputs"]["text"].as_str().unwrap().starts_with("RSTRX. Restore this image"));
+        assert!(g.get("magic").is_none() && g.get("snapback").is_none());
+        assert_eq!((&g["schedule"]["inputs"]["width"], &g["schedule"]["inputs"]["height"]), (&json!(512), &json!(384)));
+        assert_eq!(g["schedule"]["inputs"]["steps"], 12);
+        let (w, h) = (r.width as f64, r.height as f64);
+        assert!((w * h / (4.0 * 1048576.0) - 1.0).abs() < 0.03 && (w / h - 514.0 / 387.0).abs() < 0.02, "{w}×{h}");
     }
 }

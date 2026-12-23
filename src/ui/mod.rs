@@ -10,12 +10,12 @@ mod boxes;
 
 use crate::catalogue::{self, File};
 use crate::engine::{Download, Engine, Event, Problem, plain};
-use crate::library::{self, Family, Folder, Library};
+use crate::library::{self, Folder, Library};
 use crate::paths::Settings;
-use crate::recipe::{EditLora, EditNodes, LoraUse, Mode, Recipe, Source, size_for, size_like, speeds};
-use crate::styles::{self, STYLES};
+use crate::recipe::{EditLora, EditNodes, LoraUse, Mode, Model, Recipe, Source, Task, size_for, size_like, speeds};
+use crate::styles::{self, CONVERSIONS, REAL_LORA, STYLES};
 use crate::{hf, png_meta, worker};
-use bench::{AREAS, Bench, SAMPLERS, SCHEDULERS, SHAPES, Slot};
+use bench::{AREAS, Bench, SAMPLERS, SCHEDULERS, SHAPES, Slot, UPSCALES};
 use canvas::Canvas;
 use drop::Dropped;
 use flower::Flower;
@@ -77,7 +77,11 @@ pub fn load_look(complain: impl Fn(String) + 'static) {
 pub enum Use {
     /// Whatever the open bench would want it for.
     Auto,
+    /// A slot of the open bench.
     Source(usize),
+    /// The same slot on the open model's Edit bench.
+    Edit(usize),
+    Upscale,
     Start,
     Trace,
     Reuse,
@@ -113,7 +117,7 @@ pub struct App {
     pages: gtk::Stack,
     booth: gtk::Stack,
     viewer: Viewer,
-    modes: Vec<gtk::ToggleButton>,
+    tabs: Vec<gtk::ToggleButton>,
     models_button: gtk::ToggleButton,
     gpu: gtk::Button,
     empty: Flower,
@@ -147,18 +151,18 @@ impl App {
         for saved in &settings.drafts {
             drafts[saved.mode as usize] = saved.clone();
         }
-        let mode = Mode::ALL[settings.mode.min(2)];
+        let mode = Mode::ALL.get(settings.mode).copied().unwrap_or(Mode::Krea);
         use_font(&settings.font);
         let (engine, events) = Engine::start(settings);
 
-        // Header: modes on the left, models and machine on the right.
+        // Header: models on the left, downloads and machine on the right.
         let switch = gtk::Box::builder().css_classes(["modes"]).build();
-        let mut modes: Vec<gtk::ToggleButton> = vec![];
-        for label in ["Krea 2", "MOSS", "Edit"] {
-            let b = gtk::ToggleButton::with_label(label);
-            b.set_group(modes.first());
+        let mut tabs: Vec<gtk::ToggleButton> = vec![];
+        for (n, model) in Model::ALL.into_iter().enumerate() {
+            let b = gtk::ToggleButton::builder().label(model.title()).tooltip_text(format!("Ctrl+{}", n + 1)).build();
+            b.set_group(tabs.first());
             switch.append(&b);
-            modes.push(b);
+            tabs.push(b);
         }
         let gpu = gtk::Button::builder().css_classes(["quiet"]).tooltip_text("Click to free the models bloom has in GPU memory").visible(false).build();
         let models_button = gtk::ToggleButton::with_label("Models");
@@ -182,7 +186,7 @@ impl App {
         let compare = gtk::ToggleButton::builder().label("Compare").tooltip_text("Drag the line between before and after").build();
         let facts = gtk::Label::builder().hexpand(true).xalign(1.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["note"]).build();
         let actions_bar = gtk::Box::builder().spacing(6).margin_start(8).margin_end(8).margin_bottom(4).build();
-        for (label, action) in [("Reuse settings", "win.reuse"), ("Vary", "win.vary"), ("Edit", "win.edit")] {
+        for (label, action) in [("Reuse settings", "win.reuse"), ("Vary", "win.vary"), ("Edit", "win.edit"), ("Upscale", "win.upscale")] {
             actions_bar.append(&gtk::Button::builder().label(label).action_name(action).build());
         }
         actions_bar.append(&compare);
@@ -222,7 +226,7 @@ impl App {
         let window = gtk::ApplicationWindow::builder().application(gtk_app).title("bloom").default_width(1280).default_height(800).titlebar(&header).child(&pages).build();
 
         let app = Rc::new(App {
-            window, bench, canvas, strip, models, engine, pages, booth, viewer, modes, models_button, gpu, empty, empty_note, zones,
+            window, bench, canvas, strip, models, engine, pages, booth, viewer, tabs, models_button, gpu, empty, empty_note, zones,
             trouble, toast, toast_text,
             toast_timer: RefCell::default(),
             actions_bar, facts, compare, settings_menu,
@@ -245,7 +249,6 @@ impl App {
         app.wire_drops();
         app.wire_keys(gtk_app);
         app.wire_models();
-        app.modes[mode as usize].set_active(true);
         app.open_mode(mode);
         app.rescan(false);
         app.watch_library();
@@ -286,27 +289,112 @@ impl App {
 
     pub fn open_mode(self: &Rc<Self>, mode: Mode) {
         self.mode.set(mode);
-        self.modes[mode as usize].set_active(true);
+        self.tabs[mode.model() as usize].set_active(true);
         self.models_button.set_active(false);
         self.bench.show_steps(mode, glib::clone!(#[strong(rename_to = app)] self, move |n| {
             app.set_draft(|r| r.set_speed(&speeds(r.mode)[n]));
         }));
         let b = &self.bench;
         b.prompt.set_buffer(Some(&b.buffers[mode as usize]));
-        b.prompt_hint.set_label(match mode {
-            Mode::Krea => "Describe the image. Krea 2 likes detail: subject, setting, light, lens, style",
-            Mode::Moss => "Describe the whole picture. Put words you want written in quotes",
-            Mode::Edit => "Say what to change, and what should stay",
+        b.prompt_hint.set_label(match (mode, mode.task()) {
+            (_, Task::Edit) => "Say what to change, and what should stay",
+            (Mode::Krea, _) => "Describe the image. Krea 2 likes detail: subject, setting, light, lens, style",
+            (Mode::Moss, _) => "Describe the whole picture. Put words you want written in quotes",
+            (Mode::Ideogram, _) => "Describe the picture. Put words you want written in quotes",
+            _ => "Describe the picture in full sentences: subject, setting, light, look",
         });
-        b.edit_part.set_visible(mode == Mode::Edit);
-        b.hold_row.set_visible(mode == Mode::Edit);
+        let (model, task) = (mode.model(), mode.task());
+        for (button, t) in b.tasks.iter().zip(Task::ALL) {
+            button.set_visible(Mode::of(model, t).is_some());
+            button.set_active(t == task);
+        }
+        b.task_row.set_visible(Task::ALL.into_iter().filter(|t| Mode::of(model, *t).is_some()).count() > 1);
+        b.first.ask(if task == Task::Upscale { "Image to upscale" } else { "Image to edit" });
+        b.edit_part.set_visible(task != Task::Create);
+        b.second.root.set_visible(task == Task::Edit);
+        b.start_part.set_visible(task == Task::Create);
+        b.convert_row.set_visible(mode.converts());
+        b.match_source.set_visible(task == Task::Edit);
+        b.snapback.set_visible(mode == Mode::IdeogramEdit);
+        b.magic.set_visible(matches!(mode, Mode::Ideogram | Mode::IdeogramEdit));
+        b.upscale_part.set_visible(task == Task::Upscale);
+        b.words.set_visible(task != Task::Upscale);
+        b.size_part.set_visible(task != Task::Upscale);
+        b.boxes_part.set_visible(mode.has_boxes());
+        b.style_row.set_visible(mode.has_styles());
+        // Only Krea 2's edit adapters have these.
+        for w in [&b.adapter_part, &b.hold_row] {
+            w.set_visible(mode == Mode::Edit);
+        }
         b.edit_more.set_visible(mode == Mode::Edit);
-        b.match_source.set_visible(mode == Mode::Edit);
-        b.boxes_part.set_visible(mode == Mode::Moss);
-        b.style_row.set_visible(mode == Mode::Moss);
-        b.start_part.set_visible(mode != Mode::Edit);
+        b.steps_part.set_visible(speeds(mode).len() > 1);
+        // The newer models bring their own schedule, and Ideogram has no CFG at all.
+        let own_schedule = !matches!(model, Model::Krea | Model::Moss);
+        for (row, show) in [(1, model != Model::Ideogram), (3, !own_schedule)] {
+            (0..2).filter_map(|col| b.tuning.child_at(col, row)).for_each(|w| w.set_visible(show));
+        }
+        let (name, about) = match model {
+            Model::Flux2 => ("Guidance", "How closely to follow the prompt. 4 is usual"),
+            _ => ("CFG", "1 turns the negative prompt off and halves the work"),
+        };
+        if let Some(l) = b.tuning.child_at(0, 1).and_downcast::<gtk::Label>() {
+            l.set_label(name);
+        }
+        b.cfg.set_tooltip_text(Some(about));
+        if mode.has_boxes() {
+            self.canvas.open_for(model);
+            self.fill_boxes_menu();
+        }
         self.fill();
         self.show_page();
+    }
+
+    /// Opens another model on the same task if it has that, or to create. A bench with nothing on it
+    /// takes the prompt and pictures along, so one idea can be tried on several models.
+    pub fn open_model(self: &Rc<Self>, model: Model) {
+        let from = self.draft();
+        let task = from.mode.task();
+        let Some(mode) = Mode::of(model, task).or_else(|| Mode::of(model, Task::Create)) else { return };
+        self.open_mode(mode);
+        let to = self.draft();
+        let empty = to.prompt.trim().is_empty() && to.sources.is_empty() && !to.layout.has_boxes();
+        if mode != from.mode && mode.task() == task && empty {
+            self.set_draft(|r| {
+                (r.prompt, r.sources) = (from.prompt, from.sources);
+                if mode.converts() {
+                    r.convert = from.convert;
+                }
+                r.follow_source();
+            });
+        }
+    }
+
+    /// Writes a change of medium into the prompt, as one step for Ctrl+Z. It starts on the wording
+    /// alone; the LoRA is only ever added by hand.
+    fn convert(self: &Rc<Self>, change: Option<&styles::Conversion>) {
+        let (mode, was) = (self.mode.get(), self.loading.replace(true));
+        let words = styles::convert(&self.bench.text(mode), change.map_or("", |c| c.text));
+        let buffer = &self.bench.buffers[mode as usize];
+        buffer.begin_user_action();
+        buffer.delete(&mut buffer.start_iter(), &mut buffer.end_iter());
+        buffer.insert(&mut buffer.start_iter(), &words);
+        buffer.end_user_action();
+        self.loading.set(was);
+        self.set_draft(|r| {
+            r.prompt = words;
+            r.convert = change.map_or("", |c| c.name).into();
+            r.loras.retain(|l| !is_real(l));
+        });
+    }
+
+    /// Adds the Anything to Real LoRA to the open draft, or takes it out again.
+    fn use_real_lora(self: &Rc<Self>, on: bool) {
+        let name = self.lib.borrow().find(Folder::Loras, REAL_LORA).map_or_else(|| REAL_LORA.to_owned(), |e| e.name.clone());
+        self.set_draft(|r| match on {
+            true if r.loras.iter().any(is_real) => {}
+            true => r.loras.push(LoraUse { name, strength: 1.0, on: true }),
+            false => r.loras.retain(|l| !is_real(l)),
+        });
     }
 
     /// Fills every control from the open draft.
@@ -328,20 +416,29 @@ impl App {
         b.style.set_selected(STYLES.iter().position(|s| s.0 == r.style).map_or(0, |n| n as u32 + 1));
 
         let source = |n: usize| r.sources.get(n).map(|s| s.path.as_path());
-        if r.mode == Mode::Edit {
+        if r.mode.task() == Task::Create {
+            b.start.show(source(0));
+            b.change.set_value(r.change);
+        } else {
             b.first.show(source(0));
             b.second.show(source(1));
+            b.match_source.set_active(r.edit.match_source);
+        }
+        if r.mode == Mode::Edit {
             b.adapters[EditLora::ALL.iter().position(|l| *l == r.edit.lora).unwrap_or(0)].set_active(true);
             b.hold.set_value(r.edit.ref_boost);
             b.hold_a.set_value(r.edit.ref_boost_a);
             b.grounding.set_value(r.edit.grounding_px as f64);
             b.place.set_selected(r.edit.place as u32);
             b.place_a.set_selected(r.edit.place_a as u32);
-            b.match_source.set_active(r.edit.match_source);
-        } else {
-            b.start.show(source(0));
-            b.change.set_value(r.change);
         }
+        b.magic.set_active(r.magic);
+        b.snapback.set_active(r.snapback);
+        if b.background.text() != r.layout.background {
+            b.background.set_text(&r.layout.background);
+        }
+        b.upscale_to.set_selected(UPSCALES.iter().position(|u| u.1 == r.upscale.megapixels).unwrap_or(0) as u32);
+        b.upscale_strength.set_value(r.upscale.strength);
         self.canvas.load(&r.layout, (r.width, r.height));
         self.fill_boxes();
         self.fill_loras(&r);
@@ -355,7 +452,29 @@ impl App {
         let was = self.loading.replace(true);
         let (r, b) = (self.draft(), &self.bench);
         b.prompt_hint.set_visible(r.prompt.is_empty());
-        b.negative.set_visible(r.cfg > 1.0 && r.mode != Mode::Edit);
+        b.negative.set_visible(r.cfg > 1.0 && r.mode.takes_negative());
+        b.magic.set_sensitive(!r.boxed());
+        b.magic.set_tooltip_text(Some(if r.boxed() {
+            "Boxes go to Ideogram as you drew them, so there is nothing to write"
+        } else {
+            "Ideogram fills your prompt out into a full description first"
+        }));
+        b.background.set_visible(r.mode == Mode::Ideogram && r.layout.has_boxes());
+        b.snapback.set_sensitive(r.edit.match_source);
+        let change = CONVERSIONS.iter().position(|c| c.name == r.convert);
+        b.convert.set_selected(change.map_or(0, |n| n as u32 + 1));
+        b.real_row.set_visible(r.mode == Mode::KleinEdit && change.is_some_and(|n| CONVERSIONS[n].to_real));
+        b.real[r.loras.iter().any(is_real) as usize].set_active(true);
+        if r.mode == Mode::IdeogramUpscale {
+            let mut note = String::new();
+            if let Some(s) = r.sources.first() {
+                note = format!("{} × {} becomes {} × {}. ", s.width, s.height, r.width, r.height);
+                if s.width as f64 * s.height as f64 > 1.2 * 1024.0 * 1024.0 {
+                    note.push_str("It is redrawn from a 1 MP copy, so fine detail in a picture this large can change. ");
+                }
+            }
+            b.upscale_note.set_label(&(note + "If it invents hair or texture, try a strength of 0.7 to 0.8"));
+        }
         b.style.set_tooltip_text(Some(&styles::text(&r.style).map_or_else(
             || "Adds camera, light and detail to a short prompt".to_owned(),
             |t| format!("Added after your prompt: {t}"),
@@ -369,7 +488,7 @@ impl App {
         };
         b.shape.set_selected(near(&SHAPES, r.width as f64 / r.height as f64));
         b.area.set_selected(near(&AREAS, r.width as f64 * r.height as f64 / (1024.0 * 1024.0)));
-        let free = r.mode != Mode::Edit || !r.edit.match_source;
+        let free = !r.mode.edits() || !r.edit.match_source;
         for w in [b.shape.upcast_ref::<gtk::Widget>(), b.area.upcast_ref(), b.flip.upcast_ref()] {
             w.set_sensitive(free);
         }
@@ -429,13 +548,15 @@ impl App {
     fn offer(&self) {
         let b = &self.bench;
         let next = self.next();
+        let upscale = self.mode.get().task() == Task::Upscale;
+        let go = if upscale { "Upscale" } else { "Generate" };
         let (label, on) = match &next {
             Next::SetUp => ("Set up ComfyUI".to_owned(), true),
             Next::SettingUp => ("Setting up ComfyUI".into(), false),
             Next::Download(files) => (format!("Download {}", hf::size(files.iter().map(|f| f.bytes).sum())), true),
             Next::Downloading(..) => ("Pause download".into(), true),
-            Next::Missing(_) => ("Generate".into(), false),
-            Next::Blocked(_) | Next::Generate => ("Generate".into(), next == Next::Generate),
+            Next::Missing(_) => (go.into(), false),
+            Next::Blocked(_) | Next::Generate => (go.into(), next == Next::Generate),
         };
         b.generate_label.set_label(&label);
         b.generate.set_sensitive(on);
@@ -463,6 +584,7 @@ impl App {
         self.empty_note.set_label(&match self.next() {
             Next::SetUp | Next::SettingUp => "Set up ComfyUI first, then choose the models you want.".into(),
             Next::Download(_) | Next::Downloading(..) => "Download what this choice needs, or pick another flower.".into(),
+            _ if upscale => "Add a small, blurry or damaged picture and press Upscale.".into(),
             _ => format!("Write a prompt and press Generate, {hint}."),
         });
     }
@@ -512,6 +634,7 @@ impl App {
                 b.status.set_label("Loading models");
                 self.failed.replace(Some(*recipe));
             }
+            Event::Writing { id, on } if self.running.get() == Some(id) => b.status.set_label(if on { "Writing the prompt" } else { "Loading models" }),
             Event::Step { id, step } if self.running.get() == Some(id) => {
                 b.flower.open_to(step);
                 self.empty.open_to(step);
@@ -581,7 +704,7 @@ impl App {
                 self.models_state();
                 self.offer();
             }
-            Event::Step { .. } | Event::Preview { .. } => {}
+            Event::Writing { .. } | Event::Step { .. } | Event::Preview { .. } => {}
         }
     }
 
@@ -631,7 +754,7 @@ impl App {
     }
 
     fn show_page(&self) {
-        let boxes = self.mode.get() == Mode::Moss && self.bench.draw_boxes.is_active();
+        let boxes = self.mode.get().has_boxes() && self.bench.draw_boxes.is_active();
         self.booth.set_visible_child_name(match () {
             _ if boxes => "boxes",
             _ if self.viewer.image().is_some() => "image",
@@ -700,7 +823,7 @@ impl App {
         self.loading.set(true);
         self.bench.seed.set_text(&r.seed.to_string());
         self.bench.keep_seed.set_active(true);
-        self.bench.draw_boxes.set_active(mode == Mode::Moss && r.layout.has_boxes());
+        self.bench.draw_boxes.set_active(mode.has_boxes() && r.layout.has_boxes());
         self.loading.set(false);
         self.show_page();
     }
@@ -746,7 +869,8 @@ impl App {
                     return;
                 }
                 // Two images dropped on the first slot fill both.
-                if images.len() > 1 && matches!(how, Use::Source(0) | Use::Auto) && self.mode.get() == Mode::Edit {
+                let edits = self.mode.get().edits() && matches!(how, Use::Source(0) | Use::Auto);
+                if images.len() > 1 && (edits || how == Use::Edit(0)) {
                     rest = Some(Dropped::Files(vec![images.remove(1)]));
                 }
                 images.truncate(1);
@@ -754,10 +878,12 @@ impl App {
             }
             image => image,
         };
-        let how = match (how, self.mode.get()) {
-            (Use::Auto, Mode::Krea) => Use::Start,
-            (Use::Auto, Mode::Moss) => Use::Trace,
-            (Use::Auto, Mode::Edit) => Use::Source(self.draft().sources.len().min(1)),
+        let mode = self.mode.get();
+        let how = match (how, mode.task()) {
+            (Use::Auto, Task::Create) if mode == Mode::Moss || (mode.has_boxes() && self.bench.draw_boxes.is_active()) => Use::Trace,
+            (Use::Auto, Task::Create) => Use::Start,
+            (Use::Auto, Task::Edit) => Use::Source(self.draft().sources.len().min(1)),
+            (Use::Auto, Task::Upscale) => Use::Source(0),
             (how, _) => how,
         };
         let load = self.engine.rt.spawn_blocking(move || drop::ingest(&what));
@@ -776,21 +902,21 @@ impl App {
     }
 
     pub fn place(self: &Rc<Self>, source: Source, how: Use) {
+        let (now, model) = (self.mode.get(), self.mode.get().model());
+        let create = Mode::of(model, Task::Create).unwrap_or(Mode::Krea);
+        // MOSS can't edit, so Krea 2 does it.
+        let edit = Mode::of(model, Task::Edit).unwrap_or(Mode::Edit);
         match how {
-            Use::Source(n) => {
-                self.open_mode(Mode::Edit);
-                self.set_draft(|r| {
-                    // A second reference with no first is simply the first.
-                    let n = n.min(r.sources.len());
-                    r.sources.truncate(2);
-                    if n < r.sources.len() { r.sources[n] = source } else { r.sources.push(source) }
-                    if r.edit.match_source {
-                        (r.width, r.height) = size_like(&r.sources[0]);
-                    }
-                });
+            Use::Source(n) | Use::Edit(n) => {
+                self.open_mode(if matches!(how, Use::Edit(_)) || now.task() == Task::Create { edit } else { now });
+                self.set_draft(|r| put_source(r, n, source));
+            }
+            Use::Upscale => {
+                self.open_mode(Mode::IdeogramUpscale);
+                self.set_draft(|r| put_source(r, 0, source));
             }
             Use::Trace => {
-                self.open_mode(Mode::Moss);
+                self.open_mode(if create.has_boxes() { create } else { Mode::Moss });
                 self.bench.draw_boxes.set_active(true);
                 match gdk::Texture::from_filename(&source.path) {
                     Ok(t) => {
@@ -806,8 +932,8 @@ impl App {
                 }
             }
             Use::Start | Use::Auto | Use::Reuse => {
-                if self.mode.get() == Mode::Edit {
-                    self.open_mode(Mode::Krea);
+                if now != create {
+                    self.open_mode(create);
                 }
                 self.set_draft(|r| r.sources = vec![source]);
             }
@@ -919,7 +1045,7 @@ impl App {
         };
         set(&self.bench.model, lib.models(r.mode).map(|e| e.name.clone()).collect(), &r.model);
         for (d, folder, chosen) in [(&self.bench.text_encoder, Folder::TextEncoders, &r.text_encoder), (&self.bench.vae, Folder::Vae, &r.vae)] {
-            let names = lib.choices(folder, r.mode);
+            let names = lib.choices(folder, r.mode.model());
             let now = chosen.clone().unwrap_or_else(|| names[0].clone());
             set(d, names, &now);
         }
@@ -966,15 +1092,14 @@ impl App {
     /// The LoRAs that fit this mode, then any bloom can't place.
     fn fill_lora_menu(self: &Rc<Self>, list: &gtk::ListBox) {
         list.remove_all();
-        let (mode, lib) = (self.mode.get(), self.lib.borrow());
+        let (ours, lib) = (Some(self.mode.get().model()), self.lib.borrow());
         let used: Vec<String> = self.draft().loras.into_iter().map(|l| l.name).collect();
-        let fits = |f: Family| lib.style_loras().filter(move |e| if f == Family::Other { e.family == f } else { e.family.fits(mode) });
-        let ours = if mode == Mode::Moss { Family::Moss } else { Family::Krea };
-        for e in fits(ours).chain(fits(Family::Other)).filter(|e| !used.contains(&e.name)) {
+        let of = |m: Option<Model>| lib.style_loras().filter(move |e| e.family == m);
+        for e in of(ours).chain(of(None)).filter(|e| !used.contains(&e.name)) {
             let label = gtk::Label::builder().label(e.title()).xalign(0.0).build();
             let row = gtk::Box::builder().orientation(gtk::Orientation::Vertical).margin_top(4).margin_bottom(4).build();
             row.append(&label);
-            if e.family == Family::Other {
+            if e.family.is_none() {
                 row.append(&gtk::Label::builder().label("May not fit this model").xalign(0.0).css_classes(["note"]).build());
             }
             let item = gtk::ListBoxRow::builder().child(&row).name(&e.name).build();
@@ -999,10 +1124,10 @@ impl App {
     // ---- wiring --------------------------------------------------------------------------
 
     fn wire_header(self: &Rc<Self>) {
-        for (n, b) in self.modes.iter().enumerate() {
+        for (b, model) in self.tabs.iter().zip(Model::ALL) {
             b.connect_clicked(glib::clone!(#[strong(rename_to = app)] self, move |_| {
                 app.save_session();
-                app.open_mode(Mode::ALL[n]);
+                app.open_model(model);
             }));
         }
         self.models_button.connect_toggled(glib::clone!(#[strong(rename_to = app)] self, move |b| {
@@ -1085,9 +1210,40 @@ impl App {
         for buffer in &b.buffers {
             on!(buffer, connect_changed, |app, t| {
                 let text = t.text(&t.start_iter(), &t.end_iter(), false);
-                app.edit(|r| r.prompt = text.into())
+                app.edit(|r| {
+                    r.prompt = text.into();
+                    // Undo, redo and pasting move the wording too. Once edited it is still the same change.
+                    if let Some(c) = styles::conversion_in(&r.prompt) {
+                        r.convert = c.name.into();
+                    } else if r.prompt.is_empty() {
+                        r.convert.clear();
+                    }
+                })
             });
         }
+        for (b, task) in b.tasks.iter().zip(Task::ALL) {
+            on!(b, connect_clicked, |app, _b| {
+                app.save_session();
+                if let Some(mode) = Mode::of(app.mode().model(), task) {
+                    app.open_mode(mode);
+                }
+            });
+        }
+        on!(b.convert, connect_selected_notify, |app, d| {
+            if !app.loading.get() {
+                app.convert((d.selected() as usize).checked_sub(1).map(|n| &CONVERSIONS[n]));
+            }
+        });
+        on!(b.real[0], connect_clicked, |app, _b| app.use_real_lora(false));
+        on!(b.real[1], connect_clicked, |app, _b| app.use_real_lora(true));
+        on!(b.magic, connect_toggled, |app, c| app.edit(|r| r.magic = c.is_active()));
+        on!(b.snapback, connect_toggled, |app, c| app.edit(|r| r.snapback = c.is_active()));
+        on!(b.background, connect_changed, |app, e| app.edit(|r| r.layout.background = e.text().into()));
+        on!(b.upscale_strength, connect_value_changed, |app, s| app.edit(|r| r.upscale.strength = s.value()));
+        on!(b.upscale_to, connect_selected_notify, |app, d| app.edit(|r| {
+            r.upscale.megapixels = UPSCALES[d.selected() as usize].1;
+            r.follow_source();
+        }));
         on!(b.negative, connect_changed, |app, e| app.edit(|r| r.negative = e.text().into()));
         on!(b.hold, connect_value_changed, |app, s| app.edit(|r| r.edit.ref_boost = s.value()));
         on!(b.hold_a, connect_value_changed, |app, s| app.edit(|r| r.edit.ref_boost_a = s.value()));
@@ -1134,9 +1290,7 @@ impl App {
             let on = c.is_active();
             app.edit(|r| {
                 r.edit.match_source = on;
-                if let (true, Some(s)) = (on, r.sources.first()) {
-                    (r.width, r.height) = size_like(s);
-                }
+                r.follow_source();
             })
         });
 
@@ -1187,7 +1341,10 @@ impl App {
         slot.button.add_controller(drop::target(glib::clone!(#[strong(rename_to = app)] self, move |d| app.take(d, how))));
         slot.clear.connect_clicked(glib::clone!(#[strong(rename_to = app)] self, move |_| {
             let n = if let Use::Source(n) = how { n } else { 0 };
-            app.set_draft(|r| drop_at(&mut r.sources, n));
+            app.set_draft(|r| {
+                drop_at(&mut r.sources, n);
+                r.follow_source();
+            });
         }));
     }
 
@@ -1247,8 +1404,9 @@ impl App {
                 app.take(Some(Dropped::Files(vec![p])), how);
             }
         }
-        add("edit", |app| give(app, Use::Source(0)));
-        add("second", |app| give(app, Use::Source(1)));
+        add("edit", |app| give(app, Use::Edit(0)));
+        add("second", |app| give(app, Use::Edit(1)));
+        add("upscale", |app| give(app, Use::Upscale));
         add("start", |app| give(app, Use::Start));
         add("trace", |app| give(app, Use::Trace));
         add("copy", |app| {
@@ -1285,7 +1443,7 @@ impl App {
     }
 
     fn wire_drops(self: &Rc<Self>) {
-        for (label, how) in [("Edit it", Use::Source(0)), ("Start from it", Use::Start), ("Trace boxes over it", Use::Trace), ("Reuse its settings", Use::Reuse)] {
+        for (label, how) in [("Edit it", Use::Edit(0)), ("Start from it", Use::Start), ("Trace boxes over it", Use::Trace), ("Reuse its settings", Use::Reuse)] {
             let zone = gtk::Label::builder().label(label).css_classes(["zone"]).build();
             zone.add_controller(drop::target(glib::clone!(#[strong(rename_to = app)] self, move |d| app.take(d, how))));
             self.zones.append(&zone);
@@ -1306,17 +1464,21 @@ impl App {
         let paste = gtk::EventControllerKey::new();
         paste.set_propagation_phase(gtk::PropagationPhase::Capture);
         paste.connect_key_pressed(glib::clone!(#[strong(rename_to = app)] self, move |_, key, _, mods| {
-            if !mods.contains(gdk::ModifierType::CONTROL_MASK) {
-                return glib::Propagation::Proceed;
-            }
+            let digit = key.to_unicode().and_then(|c| c.to_digit(10)).and_then(|d| (d as usize).checked_sub(1));
             match key {
-                gdk::Key::v => app.paste(),
-                gdk::Key::_1 | gdk::Key::_2 | gdk::Key::_3 => {
-                    app.open_mode(Mode::ALL[(key.to_unicode().unwrap_or('1') as usize) - '1' as usize]);
-                    glib::Propagation::Stop
+                gdk::Key::v if mods.contains(gdk::ModifierType::CONTROL_MASK) => return app.paste(),
+                _ if mods.contains(gdk::ModifierType::CONTROL_MASK) => {
+                    let Some(model) = digit.and_then(|n| Model::ALL.get(n)) else { return glib::Propagation::Proceed };
+                    app.open_model(*model);
                 }
-                _ => glib::Propagation::Proceed,
+                _ if mods.contains(gdk::ModifierType::ALT_MASK) => {
+                    let task = digit.and_then(|n| Task::ALL.get(n));
+                    let Some(mode) = task.and_then(|t| Mode::of(app.mode().model(), *t)) else { return glib::Propagation::Proceed };
+                    app.open_mode(mode);
+                }
+                _ => return glib::Propagation::Proceed,
             }
+            glib::Propagation::Stop
         }));
         self.window.add_controller(paste);
         // Clicking anywhere else leaves a text field, so the next Ctrl+V is for images.
@@ -1449,6 +1611,18 @@ fn drop_at<T>(list: &mut Vec<T>, n: usize) {
     }
 }
 
+/// Puts a picture in a slot. A second one with no first is simply the first.
+fn put_source(r: &mut Recipe, n: usize, source: Source) {
+    r.sources.truncate(2);
+    let n = n.min(r.sources.len());
+    if n < r.sources.len() { r.sources[n] = source } else { r.sources.push(source) }
+    r.follow_source();
+}
+
+fn is_real(l: &LoraUse) -> bool {
+    l.name.rsplit('/').next() == Some(REAL_LORA)
+}
+
 /// Short enough to read out or type back.
 fn random_seed() -> u64 {
     glib::random_int() as u64
@@ -1471,6 +1645,7 @@ fn image_menu() -> gio::Menu {
     menu.append_section(None, &section(&[
         ("Edit this image", "win.edit"),
         ("Use as second reference", "win.second"),
+        ("Upscale this image", "win.upscale"),
         ("Start from it", "win.start"),
         ("Trace boxes over it", "win.trace"),
     ]));

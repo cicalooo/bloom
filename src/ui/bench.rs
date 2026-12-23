@@ -1,8 +1,8 @@
 //! The controls on the left. This file only builds them; `mod.rs` gives them meaning.
 use super::flower::Flower;
 use crate::library::Folder;
-use crate::recipe::{EditLora, Mode, PLACEMENTS, speeds};
-use crate::styles::STYLES;
+use crate::recipe::{EditLora, Mode, PLACEMENTS, Task, speeds};
+use crate::styles::{CONVERSIONS, STYLES};
 use gtk::prelude::*;
 use gtk::{glib, pango};
 
@@ -20,6 +20,7 @@ pub const SHAPES: [(&str, f64); 11] = [
     ("Cinema 21:9", 21.0 / 9.0),
 ];
 pub const AREAS: [(&str, f64); 5] = [("0.5 MP", 0.5), ("1 MP", 1.0), ("1.5 MP", 1.5), ("2 MP", 2.0), ("4 MP", 4.0)];
+pub const UPSCALES: [(&str, f64); 3] = [("4 MP", 4.0), ("8 MP", 8.0), ("16 MP, slow", 16.0)];
 pub const SAMPLERS: [&str; 6] = ["euler", "er_sde", "euler_ancestral", "dpmpp_2m", "res_multistep", "uni_pc"];
 pub const SCHEDULERS: [&str; 5] = ["simple", "normal", "beta", "sgm_uniform", "karras"];
 
@@ -34,6 +35,11 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// Says what an empty slot is for.
+    pub fn ask(&self, what: &str) {
+        self.hint.set_label(what);
+    }
+
     fn new(hint: &str) -> Slot {
         let picture = gtk::Picture::builder().can_shrink(true).content_fit(gtk::ContentFit::Contain).visible(false).build();
         let label = gtk::Label::builder().label(hint).css_classes(["note"]).build();
@@ -70,13 +76,23 @@ impl Slot {
 
 pub struct Bench {
     pub root: gtk::Box,
+    pub task_row: gtk::Box,
+    pub tasks: Vec<gtk::ToggleButton>,
     pub edit_part: gtk::Box,
     pub first: Slot,
     pub second: Slot,
+    pub convert_row: gtk::Box,
+    pub convert: gtk::DropDown,
+    /// How to reach a photo with Klein: the wording alone, or a LoRA as well.
+    pub real_row: gtk::Box,
+    pub real: [gtk::ToggleButton; 2],
+    pub adapter_part: gtk::Box,
     pub adapters: Vec<gtk::ToggleButton>,
     pub adapter_note: gtk::Label,
     pub prompt: gtk::TextView,
-    pub buffers: [gtk::TextBuffer; 3],
+    pub buffers: [gtk::TextBuffer; Mode::ALL.len()],
+    pub words: gtk::Box,
+    pub magic: gtk::CheckButton,
     pub prompt_hint: gtk::Label,
     pub negative: gtk::Entry,
     pub style_row: gtk::Box,
@@ -87,11 +103,19 @@ pub struct Bench {
     pub draw_boxes: gtk::ToggleButton,
     pub boxes_menu: gtk::MenuButton,
     pub boxes: gtk::ListBox,
+    pub background: gtk::Entry,
+    pub upscale_part: gtk::Box,
+    pub upscale_to: gtk::DropDown,
+    pub upscale_strength: gtk::Scale,
+    pub upscale_note: gtk::Label,
     pub start_part: gtk::Box,
     pub start: Slot,
     pub change: gtk::Scale,
     pub steps: gtk::Box,
     pub steps_note: gtk::Label,
+    pub steps_part: gtk::Box,
+    pub size_part: gtk::Box,
+    pub snapback: gtk::CheckButton,
     pub shape: gtk::DropDown,
     pub area: gtk::DropDown,
     pub flip: gtk::Button,
@@ -109,6 +133,8 @@ pub struct Bench {
     pub cfg: gtk::SpinButton,
     pub sampler: gtk::DropDown,
     pub scheduler: gtk::DropDown,
+    /// Steps, CFG, sampler and scheduler, a line each.
+    pub tuning: gtk::Grid,
     pub edit_more: gtk::Grid,
     pub hold_a: gtk::Scale,
     pub grounding: gtk::Scale,
@@ -193,6 +219,16 @@ impl Bench {
     pub fn new() -> Bench {
         let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(9).css_classes(["bench-body"]).build();
 
+        let task_row = gtk::Box::builder().css_classes(["linked"]).homogeneous(true).build();
+        let mut tasks: Vec<gtk::ToggleButton> = vec![];
+        for (n, task) in Task::ALL.into_iter().enumerate() {
+            let b = gtk::ToggleButton::builder().label(task.title()).tooltip_text(format!("Alt+{}", n + 1)).build();
+            b.set_group(tasks.first());
+            task_row.append(&b);
+            tasks.push(b);
+        }
+        body.append(&task_row);
+
         // Edit: what to change, and with which adapter.
         let first = Slot::new("Image to edit");
         let second = Slot::new("Second reference");
@@ -214,10 +250,37 @@ impl Bench {
         }
         let adapter_note = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["note"]).build();
         let edit_part = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        let adapter_part = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        adapter_part.append(&adapter_row);
+        adapter_part.append(&adapter_note);
+        let changes: Vec<&str> = std::iter::once("Choose a change").chain(CONVERSIONS.iter().map(|c| c.name)).collect();
+        let convert = choices(&changes);
+        convert.set_tooltip_text(Some("Writes the change into the prompt, where you can edit it"));
+        convert.update_property(&[gtk::accessible::Property::Label("Convert")]);
+        let convert_row = row(&[&name("Convert"), &convert]);
+        let real = [
+            gtk::ToggleButton::builder().label("Prompt only").tooltip_text("The wording does all the work").build(),
+            gtk::ToggleButton::builder().label("Anything to Real").tooltip_text("Adds the Anything to Real LoRA to your prompt, for when the wording alone falls short").build(),
+        ];
+        real[1].set_group(Some(&real[0]));
+        let real_row = gtk::Box::builder().css_classes(["linked"]).homogeneous(true).build();
+        real.iter().for_each(|b| real_row.append(b));
         edit_part.append(&slots);
-        edit_part.append(&adapter_row);
-        edit_part.append(&adapter_note);
+        edit_part.append(&convert_row);
+        edit_part.append(&real_row);
+        edit_part.append(&adapter_part);
         body.append(&edit_part);
+
+        // Upscale: how large, and how hard.
+        let upscale_to = choices(&UPSCALES.map(|u| u.0));
+        upscale_to.update_property(&[gtk::accessible::Property::Label("Upscale to")]);
+        let upscale_strength = slider(0.5, 1.0, 0.05, 2, "Lower is softer, and invents less");
+        let upscale_note = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["note"]).build();
+        let upscale_part = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        upscale_part.append(&row(&[&name("Upscale to"), &upscale_to]));
+        upscale_part.append(&row(&[&name("Strength"), &upscale_strength]));
+        upscale_part.append(&upscale_note);
+        body.append(&upscale_part);
 
         // Prompt. One buffer per mode, so each keeps its own text and undo history.
         let buffers = std::array::from_fn(|_| gtk::TextBuffer::builder().enable_undo(true).build());
@@ -244,6 +307,8 @@ impl Bench {
         let words = gtk::Box::new(gtk::Orientation::Vertical, 5);
         words.append(&over);
         words.append(&style_row);
+        let magic = gtk::CheckButton::with_label("Magic prompt");
+        words.append(&magic);
         words.append(&negative);
         body.append(&words);
 
@@ -251,7 +316,7 @@ impl Bench {
         let hold_row = row(&[&name("Likeness"), &hold]);
         body.append(&hold_row);
 
-        // MOSS boxes.
+        // Layout boxes.
         let draw_boxes = gtk::ToggleButton::with_label("Draw boxes");
         draw_boxes.set_tooltip_text(Some("Place objects, people and text where you want them"));
         let boxes_menu = gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("Layout file and JSON").build();
@@ -260,6 +325,9 @@ impl Bench {
         let boxes_part = gtk::Box::new(gtk::Orientation::Vertical, 4);
         boxes_part.append(&row(&[&draw_boxes, &spacer, &boxes_menu]));
         boxes_part.append(&boxes);
+        let background = gtk::Entry::builder().placeholder_text("Background, or empty to use the prompt").build();
+        background.update_property(&[gtk::accessible::Property::Label("Background")]);
+        boxes_part.append(&background);
         body.append(&boxes_part);
 
         // Steps, one flower each.
@@ -281,7 +349,9 @@ impl Bench {
         let match_source = gtk::CheckButton::with_label("Same size as the image to edit");
         let size = gtk::Label::builder().xalign(0.0).css_classes(["note"]).build();
         let size_part = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let snapback = gtk::CheckButton::with_label("Keep untouched areas exact");
         size_part.append(&match_source);
+        size_part.append(&snapback);
         size_part.append(&row(&[&shape, &area, &flip, &size]));
         body.append(&size_part);
 
@@ -371,7 +441,9 @@ impl Bench {
         root.append(&foot);
 
         Bench {
-            root, edit_part, first, second, adapters, adapter_note, prompt, buffers, prompt_hint, negative, style_row, style, hold_row, hold,
+            root, task_row, tasks, convert_row, convert, real_row, real, adapter_part, words, magic, background,
+            upscale_part, upscale_to, upscale_strength, upscale_note, steps_part, size_part, snapback, tuning: g,
+            edit_part, first, second, adapters, adapter_note, prompt, buffers, prompt_hint, negative, style_row, style, hold_row, hold,
             boxes_part, draw_boxes, boxes_menu, boxes, start_part, start, change, steps, steps_note, shape, area, flip,
             match_source, size, loras, add_lora, seed, keep_seed, count, model, text_encoder, vae, step_count, cfg, sampler, scheduler,
             edit_more, hold_a, grounding, place, place_a, generate, generate_label, flower, stop, status, progress,

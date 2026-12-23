@@ -42,7 +42,7 @@ pub struct Settings {
     pub comfy_args: String,
     /// An interface font by name; empty follows the desktop.
     pub font: String,
-    /// The three benches as they were left, in `Mode` order.
+    /// The benches as they were left, in `Mode` order.
     pub drafts: Vec<Recipe>,
     pub mode: usize,
 }

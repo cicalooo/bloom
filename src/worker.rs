@@ -220,8 +220,42 @@ mod tests {
         assert!(is_set_up() && !lines.borrow().iter().any(|l| l.contains("Cloning")), "{lines:?}");
     }
 
+    /// Every mode at every length, plain and with all it can take. No file named here exists, so
+    /// ComfyUI checks the wiring and then has to turn each job down.
+    fn every_graph() -> Vec<serde_json::Value> {
+        use crate::recipe::{LoraUse, Mode, Recipe, Source, speeds};
+        let absent = || "absent.safetensors".to_owned();
+        let mut graphs = vec![];
+        for mode in Mode::ALL {
+            for (speed, count, boxes) in speeds(mode).iter().flat_map(|s| [(s, 0, false), (s, 1, false), (s, 2, false), (s, 0, true)]) {
+                let most = if mode.edits() { 2 } else { 1 };
+                if count > most || (count == 0) == (mode.task() != crate::recipe::Task::Create) || boxes && !mode.has_boxes() {
+                    continue;
+                }
+                let mut r = Recipe { prompt: "a boat".into(), change: 0.6, ..Recipe::new(mode) };
+                r.set_speed(speed);
+                r.loras.push(LoraUse { name: absent(), strength: 1.0, on: true });
+                r.sources = vec![Source { path: "absent.png".into(), width: 640, height: 480 }; count];
+                r.follow_source();
+                if boxes {
+                    r.layout.items.push(Default::default());
+                }
+                let files = crate::graph::Files {
+                    model: absent(),
+                    text_encoder: absent(),
+                    vae: absent(),
+                    speed_lora: r.speed_lora.as_ref().map(|_| absent()),
+                    edit_lora: r.task_lora().map(|_| absent()),
+                    magic_lora: r.writes_caption().then(absent),
+                };
+                graphs.push(crate::graph::build(&r, &files, &vec!["absent.png".to_owned(); count]));
+            }
+        }
+        graphs
+    }
+
     /// Starts the real ComfyUI on the CPU and checks both edit versions are there, each from its own
-    /// pack. Nothing is generated and no model is loaded.
+    /// pack, and that it accepts bloom's wiring. Nothing is generated and no model is loaded.
     #[test]
     #[ignore = "needs the ComfyUI install"]
     fn both_edit_versions_load_and_comfyui_stops() {
@@ -238,6 +272,16 @@ mod tests {
                 }
                 let placement = all[nodes.patch()]["input"]["optional"].get("ref_position");
                 assert_eq!(placement.is_some(), nodes == EditNodes::V2);
+            }
+            for graph in every_graph() {
+                let sent = reqwest::Client::new().post(format!("http://127.0.0.1:{}/prompt", run.port)).json(&serde_json::json!({ "prompt": graph })).send().await.unwrap();
+                assert_eq!(sent.status(), 400, "a job without its files was accepted");
+                let answer: serde_json::Value = sent.json().await.unwrap();
+                let errors = answer["node_errors"].as_object().unwrap().values();
+                let problems = errors.flat_map(|n| n["errors"].as_array().unwrap().iter().map(|e| (n["class_type"].clone(), e.clone())));
+                // The absent files are the only thing ComfyUI may object to.
+                let real: Vec<_> = problems.filter(|(_, e)| !e.to_string().contains("absent")).collect();
+                assert!(real.is_empty(), "{real:#?}\n{graph:#}");
             }
             let pid = run.child.id().unwrap() as i32;
             run.stop().await;

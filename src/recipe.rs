@@ -3,30 +3,146 @@ use crate::styles;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// One bench: a model and what it is asked to do. Pictures and settings store these names and
+/// `mode as usize`, so new ones go at the end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     #[default]
     Krea,
     Moss,
+    /// Editing with Krea 2, from when that was the only editor.
     Edit,
+    Ideogram,
+    IdeogramEdit,
+    IdeogramUpscale,
+    Flux2,
+    Flux2Edit,
+    Klein,
+    KleinEdit,
 }
 
-impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Krea, Mode::Moss, Mode::Edit];
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Model {
+    Krea,
+    Moss,
+    Ideogram,
+    Flux2,
+    Klein,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Task {
+    Create,
+    Edit,
+    Upscale,
+}
+
+impl Model {
+    pub const ALL: [Model; 5] = [Model::Krea, Model::Moss, Model::Ideogram, Model::Flux2, Model::Klein];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Model::Krea => "Krea 2",
+            Model::Moss => "MOSS",
+            Model::Ideogram => "Ideogram",
+            Model::Flux2 => "Flux 2",
+            Model::Klein => "Klein",
+        }
+    }
 
     pub fn text_encoder(self) -> &'static str {
         match self {
-            Mode::Moss => "qwen3.5_9b_w4a8_gptq.safetensors",
-            _ => "qwen3vl_4b_int8_convrot.safetensors",
+            Model::Krea => "qwen3vl_4b_int8_convrot.safetensors",
+            Model::Moss => "qwen3.5_9b_w4a8_gptq.safetensors",
+            Model::Ideogram => "qwen3vl_8b_int8_convrot.safetensors",
+            Model::Flux2 => "mistral_3_small_flux2_fp4_mixed.safetensors",
+            Model::Klein => "qwen_3_8b_fp8mixed.safetensors",
+        }
+    }
+
+    /// What every build of that encoder starts with, whatever its precision.
+    pub fn text_encoder_stem(self) -> &'static str {
+        match self {
+            Model::Krea => "qwen3vl_4b",
+            Model::Moss => "qwen3.5_9b",
+            Model::Ideogram => "qwen3vl_8b",
+            Model::Flux2 => "mistral_3_small_flux2",
+            Model::Klein => "qwen_3_8b",
         }
     }
 
     pub fn vae(self) -> &'static str {
         match self {
-            Mode::Moss => "flux2-vae_small.safetensors",
-            _ => "qwen_image_vae.safetensors",
+            Model::Krea => "qwen_image_vae.safetensors",
+            // Black Forest Labs' small decoder, which Comfy's Klein workflow uses too.
+            Model::Moss | Model::Klein => "flux2-vae_small.safetensors",
+            Model::Ideogram | Model::Flux2 => "flux2-vae.safetensors",
         }
+    }
+}
+
+impl Task {
+    pub const ALL: [Task; 3] = [Task::Create, Task::Edit, Task::Upscale];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Task::Create => "Create",
+            Task::Edit => "Edit",
+            Task::Upscale => "Upscale",
+        }
+    }
+}
+
+impl Mode {
+    pub const ALL: [Mode; 10] = [
+        Mode::Krea, Mode::Moss, Mode::Edit, Mode::Ideogram, Mode::IdeogramEdit, Mode::IdeogramUpscale,
+        Mode::Flux2, Mode::Flux2Edit, Mode::Klein, Mode::KleinEdit,
+    ];
+
+    pub fn model(self) -> Model {
+        match self {
+            Mode::Krea | Mode::Edit => Model::Krea,
+            Mode::Moss => Model::Moss,
+            Mode::Ideogram | Mode::IdeogramEdit | Mode::IdeogramUpscale => Model::Ideogram,
+            Mode::Flux2 | Mode::Flux2Edit => Model::Flux2,
+            Mode::Klein | Mode::KleinEdit => Model::Klein,
+        }
+    }
+
+    pub fn task(self) -> Task {
+        match self {
+            Mode::Edit | Mode::IdeogramEdit | Mode::Flux2Edit | Mode::KleinEdit => Task::Edit,
+            Mode::IdeogramUpscale => Task::Upscale,
+            _ => Task::Create,
+        }
+    }
+
+    pub fn of(model: Model, task: Task) -> Option<Mode> {
+        Mode::ALL.into_iter().find(|m| m.model() == model && m.task() == task)
+    }
+
+    pub fn edits(self) -> bool {
+        self.task() == Task::Edit
+    }
+
+    pub fn has_boxes(self) -> bool {
+        matches!(self, Mode::Moss | Mode::Ideogram)
+    }
+
+    pub fn has_styles(self) -> bool {
+        matches!(self, Mode::Moss | Mode::Flux2 | Mode::Klein)
+    }
+
+    /// Whether the wording helpers for changing the medium of a picture apply.
+    pub fn converts(self) -> bool {
+        matches!(self, Mode::Flux2Edit | Mode::KleinEdit)
+    }
+
+    /// Whether a CFG above 1 brings in a negative prompt. Flux 2 uses the number as its guidance,
+    /// Ideogram has neither, and Krea 2's edit nodes write their own.
+    pub fn takes_negative(self) -> bool {
+        matches!(self, Mode::Krea | Mode::Moss | Mode::Klein | Mode::KleinEdit)
     }
 }
 
@@ -166,6 +282,29 @@ static MOSS: [Speed; 4] = [
     Speed { sampler: "er_sde", ..speed(25, 2.5, MOSS_SFT, None, "MOSS SFT, uses the negative prompt") },
     Speed { skip_layer: true, ..speed(50, 3.0, MOSS_SFT, None, "MOSS SFT at full length, slowest and steadiest") },
 ];
+const IDEOGRAM_46: &str = "ideogram_4.6_int8_convrot.safetensors";
+const FLUX2_DEV: &str = "flux2_dev_fp8mixed.safetensors";
+const KLEIN_9B: &str = "flux-2-klein-9b-fp8.safetensors";
+const KLEIN_BASE: &str = "flux-2-klein-base-9b-fp8.safetensors";
+/// Applied to the text encoder while it writes a caption, and never while the picture is made.
+pub const MAGIC_LORA: &str = "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors";
+pub const UPSCALE_LORA: &str = "ID4.6_Up_lora.safetensors";
+/// Word for word what the upscale LoRA was trained on.
+const UPSCALE_PROMPT: &str = "RSTRX. Restore this image to high quality: make it sharp, remove blur, noise and compression artifacts, and bring back natural fine detail and texture. Keep the content and colors unchanged.";
+
+static IDEOGRAM: [Speed; 2] = [
+    speed(3, 1.0, IDEOGRAM_46, Some("ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors"), "Quick. Say where things go, or it can mix two layouts"),
+    speed(12, 1.0, IDEOGRAM_46, None, "Ideogram 4.6 as it ships"),
+];
+static UPSCALE: [Speed; 1] = [speed(12, 1.0, IDEOGRAM_46, None, "The steps the upscale LoRA was tested with")];
+static FLUX2: [Speed; 2] = [
+    speed(8, 4.0, FLUX2_DEV, Some("Flux2TurboComfyv2.safetensors"), "Flux 2 with the Turbo LoRA"),
+    speed(20, 4.0, FLUX2_DEV, None, "Flux 2 at full length, slow on 24 GB"),
+];
+static KLEIN: [Speed; 2] = [
+    speed(4, 1.0, KLEIN_9B, None, "Klein as it ships"),
+    speed(20, 5.0, KLEIN_BASE, None, "Klein Base, uses the negative prompt"),
+];
 static EDIT: [Speed; 2] = [
     speed(8, 1.0, KREA_TURBO, None, "Turbo, right for most edits"),
     speed(20, 3.0, KREA_RAW, None, "Krea 2 Raw, better at removing things"),
@@ -176,7 +315,20 @@ pub fn speeds(mode: Mode) -> &'static [Speed] {
         Mode::Krea => &KREA,
         Mode::Moss => &MOSS,
         Mode::Edit => &EDIT,
+        Mode::Ideogram | Mode::IdeogramEdit => &IDEOGRAM,
+        Mode::IdeogramUpscale => &UPSCALE,
+        Mode::Flux2 | Mode::Flux2Edit => &FLUX2,
+        Mode::Klein | Mode::KleinEdit => &KLEIN,
     }
+}
+
+fn default_speed(mode: Mode) -> &'static Speed {
+    let steps = match mode.model() {
+        Model::Ideogram => 12,
+        Model::Klein => 4,
+        _ => 8,
+    };
+    speeds(mode).iter().find(|s| s.steps == steps).expect("every mode has its default steps")
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -192,6 +344,19 @@ pub struct Source {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Upscale {
+    pub strength: f64,
+    pub megapixels: f64,
+}
+
+impl Default for Upscale {
+    fn default() -> Self {
+        Self { strength: 1.0, megapixels: 4.0 }
+    }
 }
 
 /// Everything needed to make one image again. Stored in each PNG.
@@ -215,14 +380,21 @@ pub struct Recipe {
     pub vae: Option<String>,
     pub speed_lora: Option<String>,
     pub loras: Vec<LoraUse>,
-    /// A name from `styles`, for MOSS. Empty for none.
+    /// A name from `styles`. Empty for none.
     pub style: String,
+    /// The conversion last picked from `styles`. Its wording is in the prompt, where it can be edited.
+    pub convert: String,
     pub layout: Layout,
     pub edit: Edit,
     /// Edit: the image and an optional second reference. Elsewhere: the start image.
     pub sources: Vec<Source>,
     /// How far to move away from a start image; 1.0 ignores it.
     pub change: f64,
+    /// Ideogram: have the model write its own full caption from the prompt.
+    pub magic: bool,
+    /// Ideogram edits: put back the pixels the edit did not touch.
+    pub snapback: bool,
+    pub upscale: Upscale,
 }
 
 impl Default for Recipe {
@@ -251,13 +423,16 @@ impl Recipe {
             speed_lora: None,
             loras: vec![],
             style: String::new(),
+            convert: String::new(),
             layout: Layout::default(),
             edit: Edit::default(),
             sources: vec![],
             change: 0.6,
+            magic: true,
+            snapback: true,
+            upscale: Upscale::default(),
         };
-        let default = speeds(mode).iter().find(|s| s.steps == 8).expect("every mode has 8 steps");
-        r.set_speed(default);
+        r.set_speed(default_speed(mode));
         r
     }
 
@@ -282,14 +457,24 @@ impl Recipe {
 
     /// The text the model reads: the plain prompt, or the layout JSON once there are boxes.
     pub fn model_prompt(&self) -> String {
-        if self.mode != Mode::Moss {
-            return self.prompt.clone();
+        if self.mode == Mode::IdeogramUpscale {
+            return UPSCALE_PROMPT.into();
         }
-        let prompt = styles::text(&self.style).map_or_else(|| self.prompt.clone(), |look| styles::join(&self.prompt, look));
-        if self.layout.has_boxes() { self.layout.to_json(&prompt, self.width, self.height) } else { prompt }
+        let look = styles::text(&self.style).filter(|_| self.mode.has_styles());
+        let prompt = look.map_or_else(|| self.prompt.clone(), |look| styles::join(&self.prompt, look));
+        if self.boxed() { self.layout_json(&prompt) } else { prompt }
+    }
+
+    /// The boxes in the format of the open model.
+    pub fn layout_json(&self, caption: &str) -> String {
+        match self.mode.model() {
+            Model::Ideogram => self.layout.to_ideogram(caption, self.width, self.height),
+            _ => self.layout.to_json(caption, self.width, self.height),
+        }
     }
 
     pub fn model_negative(&self) -> String {
+        // MOSS's own guide asks for these; the other models' guides do not.
         if self.mode != Mode::Moss || styles::text(&self.style).is_none() {
             self.negative.clone()
         } else if self.negative.trim().is_empty() {
@@ -299,36 +484,112 @@ impl Recipe {
         }
     }
 
+    pub fn boxed(&self) -> bool {
+        self.mode.has_boxes() && self.layout.has_boxes()
+    }
+
+    /// The LoRA this task cannot do without, by the start of its file name.
+    pub fn task_lora(&self) -> Option<&'static str> {
+        match self.mode {
+            Mode::Edit => Some(self.edit.lora.stem()),
+            Mode::IdeogramUpscale => Some(UPSCALE_LORA),
+            _ => None,
+        }
+    }
+
+    /// Whether Ideogram writes the caption. It drops box positions, so boxes go in as they are.
+    pub fn writes_caption(&self) -> bool {
+        self.magic && matches!(self.mode, Mode::Ideogram | Mode::IdeogramEdit) && !self.boxed()
+    }
+
+    /// Untouched areas only line up with the picture when the edit has its shape.
+    pub fn snaps_back(&self) -> bool {
+        self.mode == Mode::IdeogramEdit && self.snapback && self.edit.match_source
+    }
+
+    /// Gives the output the shape of the first picture, where this mode follows it.
+    pub fn follow_source(&mut self) {
+        let Some(src) = self.sources.first() else { return };
+        (self.width, self.height) = match self.mode {
+            Mode::IdeogramUpscale => size_up(src, self.upscale.megapixels),
+            // Ideogram reads its reference in tiles of 32 pixels.
+            Mode::IdeogramEdit if self.edit.match_source => fit(src, 2.0, 32, 256),
+            m if m.edits() && self.edit.match_source => size_like(src),
+            _ => return,
+        };
+    }
+
     /// What is missing before this can run, in words for the bench.
     pub fn blocker(&self) -> Option<&'static str> {
-        if self.mode == Mode::Edit && self.sources.is_empty() {
-            Some("Add an image to edit first")
-        } else if self.prompt.trim().is_empty() && !(self.mode == Mode::Moss && self.layout.has_boxes()) {
-            Some(if self.mode == Mode::Edit { "Say what to change first" } else { "Write a prompt first" })
-        } else {
-            None
+        match self.mode.task() {
+            Task::Upscale => self.sources.is_empty().then_some("Add an image to upscale first"),
+            Task::Edit if self.sources.is_empty() => Some("Add an image to edit first"),
+            Task::Edit => self.prompt.trim().is_empty().then_some("Say what to change first"),
+            Task::Create => (self.prompt.trim().is_empty() && !self.boxed()).then_some("Write a prompt first"),
         }
     }
 }
 
 /// Nearest size with this shape and area whose sides are multiples of 16.
 pub fn size_for(aspect: f64, megapixels: f64) -> (u32, u32) {
-    let area = megapixels * 1024.0 * 1024.0;
+    let area = megapixels * MP;
     let snap = |v: f64| ((v / 16.0).round() as u32).max(16) * 16;
     (snap((area * aspect).sqrt()), snap((area / aspect).sqrt()))
 }
 
+const MP: f64 = 1024.0 * 1024.0;
+
+/// The picture's own size, held at or under `megapixels`, with sides that are multiples of `step`.
+pub fn fit(src: &Source, megapixels: f64, step: u32, least: u32) -> (u32, u32) {
+    let (w, h) = (src.width.max(1) as f64, src.height.max(1) as f64);
+    let scale = (megapixels * MP / (w * h)).sqrt().min(1.0);
+    let snap = |v: f64| ((v * scale) as u32 / step * step).max(least);
+    (snap(w), snap(h))
+}
+
 /// An edit's output size when it should match its source, held at or under 2 MP.
 pub fn size_like(src: &Source) -> (u32, u32) {
+    fit(src, 2.0, 16, 256)
+}
+
+/// An upscale's output size. Pictures come in at 2 MP or less, so every choice is larger.
+fn size_up(src: &Source, megapixels: f64) -> (u32, u32) {
     let (w, h) = (src.width.max(1) as f64, src.height.max(1) as f64);
-    let scale = (2.0 * 1024.0 * 1024.0 / (w * h)).sqrt().min(1.0);
-    let snap = |v: f64| ((v * scale / 16.0).floor() as u32).max(16) * 16;
+    let scale = (megapixels * MP / (w * h)).sqrt();
+    let snap = |v: f64| ((v * scale / 16.0) as u32 * 16).max(256);
     (snap(w), snap(h))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipes_from_before_the_newer_models_still_open() {
+        let old = r#"{"mode":"edit","prompt":"add a hat","steps":8,"cfg":1.0,"sources":[]}"#;
+        let r: Recipe = serde_json::from_str(old).unwrap();
+        assert_eq!((r.mode, r.prompt.as_str(), r.magic, r.snapback), (Mode::Edit, "add a hat", true, true));
+        assert_eq!((Mode::ALL[0], Mode::ALL[1], Mode::ALL[2]), (Mode::Krea, Mode::Moss, Mode::Edit), "saved by number");
+        for m in Mode::ALL {
+            let r = Recipe::new(m);
+            assert_eq!(serde_json::from_str::<Recipe>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
+            assert_eq!(Mode::of(m.model(), m.task()), Some(m));
+        }
+    }
+
+    #[test]
+    fn output_follows_the_picture_where_it_should() {
+        let with = |mode, width, height| {
+            let mut r = Recipe { sources: vec![Source { path: "a.png".into(), width, height }], ..Recipe::new(mode) };
+            r.follow_source();
+            (r.width, r.height)
+        };
+        assert_eq!(with(Mode::KleinEdit, 1000, 700), (992, 688));
+        assert_eq!(with(Mode::IdeogramEdit, 1000, 700), (992, 672));
+        assert_eq!(with(Mode::Klein, 1000, 700), (1024, 1024), "a start image leaves the size alone");
+        let (w, h) = with(Mode::IdeogramUpscale, 640, 480);
+        assert!((w * h) as f64 > 3.9 * MP && (w * h) as f64 <= 4.0 * MP && w % 16 == 0 && h % 16 == 0, "{w} × {h}");
+    }
 
     #[test]
     fn edits_start_on_the_legacy_nodes_and_v2_loras_leave_them() {

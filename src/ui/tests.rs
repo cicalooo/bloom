@@ -69,9 +69,24 @@ impl Cut for gtk::Label {
     }
 }
 
+/// A layer only this model has, and how wide it is.
+fn layer(m: Model) -> (&'static str, u32) {
+    match m {
+        Model::Krea => ("txtfusion.projector.weight", 0),
+        Model::Moss => ("shared_block_modulation.weight", 0),
+        Model::Ideogram => ("ref_latent_proj.weight", 0),
+        Model::Flux2 => ("single_blocks.0.linear1.weight", 6144),
+        Model::Klein => ("single_blocks.0.linear1.weight", 4096),
+    }
+}
+
 fn safetensors(path: &Path, key: &str) {
+    tensors(path, (key, 0));
+}
+
+fn tensors(path: &Path, (key, width): (&str, u32)) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let json = format!("{{\"{key}\":null}}");
+    let json = format!("{{\"{key}\":{{\"shape\":[1,{width}]}}}}");
     std::fs::write(path, [&(json.len() as u64).to_le_bytes()[..], json.as_bytes()].concat()).unwrap();
 }
 
@@ -110,6 +125,164 @@ fn check_title_bar(app: &App) {
         }
     });
     assert!(bar.height() <= 32, "the title bar is {} high{parts}", bar.height());
+}
+
+/// Sends a key to the shortcuts that work everywhere in the window.
+fn press(app: &App, key: gdk::Key, mods: gdk::ModifierType) {
+    let all = app.window.observe_controllers();
+    let keys = (0..all.n_items()).filter_map(|n| all.item(n).and_downcast::<gtk::EventControllerKey>()).find(|c| c.propagation_phase() == gtk::PropagationPhase::Capture);
+    keys.unwrap().emit_by_name::<bool>("key-pressed", &[&glib::translate::IntoGlib::into_glib(key), &0u32, &mods]);
+}
+
+/// The model and mode rows, and what is particular to the newer models.
+fn models_and_modes(app: &Rc<App>, home: &Path) {
+    let (ctrl, alt) = (gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK);
+    let b = &app.bench;
+    let small = home.join("small.png");
+    let drop = |files: Vec<PathBuf>, how| app.take(Some(Dropped::Files(files)), how);
+    let sources = |n: usize| wait_for("the images", || app.draft().sources.len() == n);
+    for m in Mode::ALL {
+        app.open_mode(m);
+        app.set_draft(|r| *r = Recipe::new(m));
+        b.draw_boxes.set_active(false);
+    }
+
+    // An empty bench takes the prompt and picture along; one in use keeps its own.
+    app.open_mode(Mode::Krea);
+    b.buffers[Mode::Krea as usize].set_text("an old boat");
+    drop(vec![small.clone()], Use::Auto);
+    sources(1);
+    press(app, gdk::Key::_3, ctrl);
+    assert_eq!((app.mode(), app.draft().prompt.as_str(), app.draft().sources.len()), (Mode::Ideogram, "an old boat", 1));
+    b.buffers[Mode::Ideogram as usize].set_text("a new boat");
+    app.tabs[Model::Krea as usize].emit_clicked();
+    assert_eq!((app.mode(), app.draft().prompt.as_str()), (Mode::Krea, "an old boat"));
+
+    // The mode row offers what the model can do, and switching model keeps the mode where it can.
+    let offered = || b.tasks.iter().filter(|t| t.is_visible()).count();
+    assert_eq!((offered(), b.task_row.is_visible()), (2, true));
+    press(app, gdk::Key::_3, alt);
+    assert_eq!(app.mode(), Mode::Krea, "Krea 2 has no Upscale");
+    press(app, gdk::Key::_2, alt);
+    assert!(app.mode() == Mode::Edit && b.tasks[1].is_active() && b.adapter_part.is_visible());
+    press(app, gdk::Key::_5, ctrl);
+    assert!(app.mode() == Mode::KleinEdit && !b.adapter_part.is_visible() && b.convert_row.is_visible());
+    press(app, gdk::Key::_2, ctrl);
+    assert!(app.mode() == Mode::Moss && !b.task_row.is_visible());
+
+    // Every mode can run with its files here, and blocks only on what it lacks.
+    for name in [crate::recipe::MAGIC_LORA, crate::recipe::UPSCALE_LORA, "krea2_identity_edit_v1_2.safetensors"] {
+        safetensors(&home.join("install/models/loras").join(name), "x.lora_A");
+    }
+    app.rescan(false);
+    wait_for("the task LoRAs", || app.lib.borrow().find(Folder::Loras, "krea2_identity_edit_v1_2.safetensors").is_some());
+    for m in Mode::ALL {
+        app.open_mode(m);
+        app.set_draft(|r| *r = Recipe::new(m));
+        assert!(matches!(app.next(), Next::Blocked(_)), "{m:?}: {:?}", app.next());
+        let row = |n| b.tuning.child_at(1, n).unwrap().is_visible();
+        assert_eq!((row(1), row(3)), (m.model() != Model::Ideogram, matches!(m.model(), Model::Krea | Model::Moss)), "{m:?}");
+        assert_eq!(b.steps_part.is_visible(), m != Mode::IdeogramUpscale);
+    }
+    app.open_mode(Mode::Klein);
+    app.set_draft(|r| r.set_speed(&speeds(Mode::Klein)[1]));
+    assert!(WidgetExt::is_visible(&b.negative));
+    app.open_mode(Mode::Flux2);
+    assert!(app.draft().cfg > 1.0 && !WidgetExt::is_visible(&b.negative), "Flux 2's number is guidance");
+
+    // Drops go where the bench wants them.
+    drop(vec![small.clone()], Use::Auto);
+    sources(1);
+    assert_eq!(app.mode(), Mode::Flux2);
+    press(app, gdk::Key::_2, alt);
+    drop(vec![small.clone(), small.clone()], Use::Auto);
+    sources(2);
+    assert_eq!((app.mode(), app.draft().width, app.draft().height), (Mode::Flux2Edit, 800, 592));
+
+    // A finished picture goes to the open model's Edit, or to Krea 2's from MOSS, and to Upscale.
+    let act = |name: &str| WidgetExt::activate_action(&app.window, name, None).unwrap();
+    act("win.edit");
+    settle(200);
+    assert_eq!(app.mode(), Mode::Flux2Edit);
+    app.open_mode(Mode::Moss);
+    act("win.edit");
+    wait_for("Krea 2's Edit", || app.mode() == Mode::Edit);
+    act("win.upscale");
+    wait_for("Upscale", || app.mode() == Mode::IdeogramUpscale && app.draft().sources.len() == 1);
+    assert_eq!((app.next(), b.generate_label.label().as_str()), (Next::Generate, "Upscale"));
+    drop(vec![small.clone()], Use::Auto);
+    wait_for("the other picture", || app.draft().sources[0].width == 800);
+    let four = app.draft().width;
+    b.upscale_to.set_selected(1);
+    assert!(app.draft().width > four && app.draft().upscale.megapixels == 8.0);
+    assert!(b.upscale_note.label().starts_with("800 × 600 becomes ") && !b.words.is_visible() && !b.second.root.is_visible());
+    act("win.edit");
+    wait_for("Ideogram's Edit", || app.mode() == Mode::IdeogramEdit);
+    assert!(app.draft().snaps_back() && app.draft().writes_caption() && b.magic.is_visible());
+    b.match_source.set_active(false);
+    assert!(!app.draft().snaps_back() && !b.snapback.is_sensitive());
+    b.match_source.set_active(true);
+
+    // Convert writes into the prompt, one Ctrl+Z takes it back, and the wording always goes first.
+    app.open_mode(Mode::KleinEdit);
+    app.set_draft(|r| *r = Recipe::new(Mode::KleinEdit));
+    drop(vec![small.clone()], Use::Auto);
+    sources(1);
+    let words = &b.buffers[Mode::KleinEdit as usize];
+    words.set_text("Keep the red scarf.");
+    b.convert.set_selected(1);
+    assert_eq!(app.draft().prompt, styles::convert("Keep the red scarf.", CONVERSIONS[0].text));
+    assert_eq!(b.text(Mode::KleinEdit), app.draft().prompt);
+    words.undo();
+    assert_eq!((app.draft().prompt.as_str(), b.convert.selected()), ("Keep the red scarf.", 0));
+    words.redo();
+    assert!(b.real_row.is_visible() && b.real[0].is_active() && app.draft().loras.is_empty() && app.next() == Next::Generate);
+    b.real[1].emit_clicked();
+    assert!(matches!(app.next(), Next::Download(f) if f.len() == 1 && f[0].name() == REAL_LORA), "offered once it is chosen");
+    b.real[0].emit_clicked();
+    assert!(app.draft().loras.is_empty() && app.next() == Next::Generate);
+    tensors(&home.join("install/models/loras/klein").join(REAL_LORA), ("diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight", 4096));
+    app.rescan(false);
+    wait_for("the LoRA", || app.lib.borrow().find(Folder::Loras, REAL_LORA).is_some());
+    b.convert.set_selected(2);
+    assert!(b.real[0].is_active() && app.draft().loras.is_empty(), "having the LoRA does not turn it on");
+    b.real[1].emit_clicked();
+    let used = app.draft().loras;
+    assert_eq!((used.len(), used[0].name.as_str(), used[0].strength, app.next()), (1, format!("klein/{REAL_LORA}").as_str(), 1.0, Next::Generate));
+    b.convert.set_selected(4);
+    assert!(app.draft().loras.is_empty() && !b.real_row.is_visible());
+    words.set_text("");
+    assert_eq!(b.convert.selected(), 0);
+
+    // Ideogram's boxes: its own background line, no caption writer, and there and back to MOSS.
+    app.open_mode(Mode::Ideogram);
+    app.set_draft(|r| *r = Recipe::new(Mode::Ideogram));
+    assert!(b.magic.is_sensitive() && !WidgetExt::is_visible(&b.background));
+    let boxed = r#"{"high_level_description":"a boat","compositional_deconstruction":{"background":"fog","elements":[{"type":"obj","bbox":[100,200,500,600],"desc":"a hull"}]}}"#;
+    app.read_layout(boxed).unwrap();
+    assert!(!b.magic.is_sensitive() && WidgetExt::is_visible(&b.background) && b.background.text() == "fog" && !app.draft().writes_caption());
+    b.background.set_text("thick fog");
+    app.canvas.select(Some(0));
+    app.canvas.key(gdk::Key::Right, gdk::ModifierType::empty());
+    assert_eq!(app.draft().layout.background, "thick fog", "moving a box must not bring the old background back");
+    assert!(app.draft().model_prompt().contains("thick fog"));
+    let moved = app.draft().layout.items;
+    act("win.boxes-send");
+    assert!(app.mode() == Mode::Moss && app.draft().layout.items == moved && app.draft().prompt == "a boat" && !WidgetExt::is_visible(&b.background));
+    assert_eq!(app.booth.visible_child_name().as_deref(), Some("boxes"));
+    act("win.boxes-send");
+    assert!(app.mode() == Mode::Ideogram && app.draft().layout.items == moved);
+    drop(vec![small.clone()], Use::Auto);
+    settle(200);
+    assert!(app.draft().sources.is_empty(), "with boxes on show, a drop is for tracing");
+    b.draw_boxes.set_active(false);
+    drop(vec![small], Use::Auto);
+    sources(1);
+
+    app.running.set(Some(9));
+    app.on_event(Event::Writing { id: 9, on: true });
+    assert_eq!(b.status.label(), "Writing the prompt");
+    app.running.set(None);
 }
 
 #[test]
@@ -191,13 +364,13 @@ fn the_whole_window() {
     let models = home.join("install/models");
     for mode in Mode::ALL {
         for s in speeds(mode) {
-            safetensors(&models.join("diffusion_models").join(s.model), if mode == Mode::Moss { "shared_block_modulation.weight" } else { "txtfusion.projector.weight" });
+            tensors(&models.join("diffusion_models").join(s.model), layer(mode.model()));
             if let Some(l) = s.lora {
                 safetensors(&models.join("loras").join(l), "x.lora_A");
             }
         }
-        safetensors(&models.join("text_encoders").join(mode.text_encoder()), "model.layers.0");
-        safetensors(&models.join("vae").join(mode.vae()), "decoder.");
+        safetensors(&models.join("text_encoders").join(mode.model().text_encoder()), "model.layers.0");
+        safetensors(&models.join("vae").join(mode.model().vae()), "decoder.");
     }
     app.rescan(false);
     wait_for("the library is read", || matches!(app.next(), Next::Blocked(_)));
@@ -473,6 +646,8 @@ fn the_whole_window() {
     app.on_event(Event::Idle);
     assert!(app.trouble.root.reveals_child() && app.trouble.again.is_visible());
 
+    models_and_modes(&app, &home);
+
     // Small targets: an empty image slot is one line, and the drop choices are a slim row.
     app.open_mode(Mode::Moss);
     app.zones.set_visible(true);
@@ -499,9 +674,12 @@ fn the_whole_window() {
         use_font(font);
         let was = wrong.len();
         app.window.set_default_size(w, h);
-        for page in 0..4 {
-            if page < 3 { app.open_mode(Mode::ALL[page]) } else { app.models_button.set_active(true) }
-            settle(150);
+        for page in 0..=Mode::ALL.len() {
+            match Mode::ALL.get(page) {
+                Some(m) => app.open_mode(*m),
+                None => app.models_button.set_active(true),
+            }
+            settle(60);
             dump.push_str(&format!("==== {w}×{h} page {page} {font}, window is {}×{}\n", app.window.width(), app.window.height()));
             inspect(app.window.upcast_ref(), app.window.upcast_ref(), 0, &mut dump, &mut wrong);
         }

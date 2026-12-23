@@ -1,5 +1,6 @@
-//! Drawing MOSS layout boxes over a blank canvas, a traced image or the last result.
-use crate::layout::{Item, Label, Layout, MIN_SIDE, Rect};
+//! Drawing layout boxes over a blank canvas, a traced image or the last result.
+use crate::layout::{Item, Label, Layout, MIN_SIDE, Rect, ideogram_box};
+use crate::recipe::Model;
 use gtk::cairo::{Context, LinearGradient};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -118,6 +119,7 @@ pub struct Canvas {
     pub draw_tool: gtk::ToggleButton,
     pointer: Cell<(f64, f64)>,
     state: RefCell<State>,
+    model: Cell<Model>,
     changed: RefCell<Option<Box<dyn Fn(Change)>>>,
     free: Cell<bool>,
 }
@@ -178,6 +180,7 @@ impl Canvas {
             draw_tool,
             pointer: Cell::default(),
             state: RefCell::new(State { size: (1024, 1024), ..State::default() }),
+            model: Cell::new(Model::Moss),
             changed: RefCell::default(),
             free: Cell::new(false),
         });
@@ -212,6 +215,15 @@ impl Canvas {
         self.frame.set_ratio(size.0 as f32 / size.1 as f32);
         self.tell_position();
         self.area.queue_draw();
+    }
+
+    /// Sets whose boxes these are. Undo stays within one model's layout.
+    pub fn open_for(&self, model: Model) {
+        if self.model.replace(model) != model {
+            let mut s = self.state.borrow_mut();
+            s.undo.clear();
+            s.redo.clear();
+        }
     }
 
     pub fn layout(&self) -> Layout {
@@ -284,7 +296,7 @@ impl Canvas {
         });
     }
 
-    /// Moves a box to another place in the order MOSS reads them, and chooses it.
+    /// Moves a box to another place in the order the model reads them, and chooses it.
     pub fn reorder(&self, from: usize, to: usize) {
         self.change_with(Change::List, |l, chosen| {
             if from < l.items.len() {
@@ -318,8 +330,12 @@ impl Canvas {
             Some(i) => {
                 let (r, cx, cy) = (i.rect, s.size.0 as i32 / 2, s.size.1 as i32 / 2);
                 format!(
-                    "Left {}, top {}, {} × {}. MOSS reads [{}, {}, {}, {}]",
-                    r.x0, r.y0, r.width(), r.height(), r.y0 - cy, r.x0 - cx, r.y1 - cy, r.x1 - cx
+                    "Left {}, top {}, {} × {}. {} reads {:?}",
+                    r.x0, r.y0, r.width(), r.height(), self.model.get().title(),
+                    match self.model.get() {
+                        Model::Ideogram => ideogram_box(&r, s.size.0, s.size.1),
+                        _ => [r.y0 - cy, r.x0 - cx, r.y1 - cy, r.x1 - cx],
+                    }
                 )
             }
             None if s.layout.items.is_empty() => "Drag to draw a box".into(),

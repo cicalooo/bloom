@@ -1,10 +1,28 @@
 # bloom
 
-A native Linux app for making and editing images with Krea 2 and MOSS Image. ComfyUI does the work out of sight; you never see a node graph.
+A native Linux app for making and editing images with Krea 2, MOSS Image, Ideogram 4.6, Flux 2 and Klein 9B. ComfyUI does the work out of sight; you never see a node graph.
 
-- **Krea 2** text to image in 2, 4, 8 or 52 steps
-- **MOSS** text to image in 4, 8, 25 or 50 steps, with boxes you draw for objects, people and text, and styles that give short prompts real camera, light and detail
-- **Edit** with Krea 2 Identity 1.2 (default), Identity 2 and General 2
+Pick a model in the title bar and what to do with it below:
+
+| Model | Create | Edit | Upscale | Steps |
+| --- | --- | --- | --- | --- |
+| Krea 2 | yes | Identity 1.2 (default), Identity 2, General 2 | | 2, 4, 8, 52 |
+| MOSS | boxes, styles | | | 4, 8, 25, 50 |
+| Ideogram 4.6 | boxes, magic prompt | up to 2 pictures, magic prompt | 4, 8 or 16 MP | 3, 12 |
+| Flux 2 | styles | up to 2 pictures, Convert | | 8, 20 |
+| Klein 9B | styles | up to 2 pictures, Convert | | 4, 20 |
+
+- **Start image**: add one under Create, on any model, to work from a picture you have.
+- **Boxes**: draw where objects, people and text go. "Send to Ideogram" and "Send to MOSS" in the boxes menu move a layout between the two.
+- **Styles** give short prompts real camera, light and detail.
+- **Magic prompt**: Ideogram writes your prompt out in full before it draws. It is left out when there are boxes, because it would drop their positions.
+- **Keep untouched areas exact**: an Ideogram edit puts back the original pixels wherever nothing changed.
+- **Convert** writes a change of medium into the prompt, for you to edit: drawings, anime and 3D to photos, photos to anime, illustration and 3D, and between 2D and 3D. The wording does the work. On Klein, "Anything to Real" adds a LoRA as a second option, only when you pick it.
+- **Upscale** redraws small, blurry or JPEG-damaged pictures larger. It works from a 1 MP copy, so fine detail in larger pictures can change. If it invents hair or texture, lower the strength to 0.7 or 0.8.
+
+Switching to a model with an empty bench takes your prompt and pictures along.
+
+## Krea 2 edit adapters
 
 Identity 1.2 and the 2.0 adapters each have their own workflow and their own nodes, side by side in one ComfyUI. Switching between them needs no restart.
 
@@ -38,10 +56,20 @@ Download the ones bloom suggests from the Models page, or bring your own `.safet
 
 | Folder | For |
 | --- | --- |
-| `diffusion_models` | Krea 2 and MOSS base models |
+| `diffusion_models` | Base models |
 | `text_encoders` | CLIP |
 | `vae` | VAE |
 | `loras` | LoRAs |
+
+Space for the newer models, as the Models page downloads them:
+
+| Set | Size | Before downloading |
+| --- | --- | --- |
+| Ideogram 4.6 | 20.1 GB, and 0.6 GB for 3 steps and Upscale | accept the terms on Hugging Face |
+| Klein 9B | 18.1 GB, and 9.6 GB for the 20-step Base | accept the terms on Hugging Face |
+| Flux 2 | 50.5 GB, and about 48 GB of memory to run | |
+
+These three are licensed for non-commercial use.
 
 The folder buttons in bloom open them. New files show up within a few seconds, once they have finished copying. Choose the base model, CLIP and VAE beside each other on the left; a base model you pick yourself stays when you change steps.
 
@@ -53,11 +81,12 @@ Drop an image to edit it, start from it, trace boxes over it, or reuse its setti
 | --- | --- |
 | Ctrl+Enter | Generate |
 | Esc | Stop, and clear what is waiting |
-| Ctrl+1, 2, 3 | Krea 2, MOSS, Edit |
+| Ctrl+1 to 5 | Krea 2, MOSS, Ideogram, Flux 2, Klein |
+| Alt+1, 2, 3 | Create, Edit, Upscale |
 | Ctrl+V | Use a copied image, outside text and number fields |
 | Left, Right, Delete | Browse and trash results |
 
-On the MOSS box canvas (the Keys button there shows the same list):
+On the box canvas, for MOSS and Ideogram (the Keys button there shows the same list):
 
 | Key | Does |
 | --- | --- |

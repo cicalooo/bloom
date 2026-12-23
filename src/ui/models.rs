@@ -2,7 +2,7 @@
 use crate::catalogue::{File, GROUPS, Item};
 use crate::engine::{Download, Engine};
 use crate::hf;
-use crate::library::{Entry, Family, Folder, Library, LoraRole};
+use crate::library::{Entry, Folder, Library, LoraRole};
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 use std::cell::{Cell, RefCell};
@@ -81,6 +81,10 @@ impl Models {
                 let words = gtk::Box::builder().orientation(gtk::Orientation::Vertical).hexpand(true).build();
                 words.append(&text(item.title, "row-title"));
                 words.append(&text(item.about, "note"));
+                if let Some(page) = item.terms() {
+                    let link = gtk::LinkButton::builder().uri(page).label("Accept the terms on Hugging Face first").halign(gtk::Align::Start).css_classes(["terms"]).build();
+                    words.append(&link);
+                }
                 let bar = gtk::ProgressBar::builder().visible(false).margin_top(4).build();
                 words.append(&bar);
                 let state = gtk::Label::builder().css_classes(["note"]).build();
@@ -364,11 +368,10 @@ fn use_of(e: &Entry) -> &'static str {
     match (e.folder, e.role, e.family) {
         (Folder::TextEncoders | Folder::Vae, ..) => "",
         (Folder::Loras, LoraRole::Speed, _) => "Step adapter",
-        (Folder::Loras, LoraRole::Edit, _) => "Edit adapter",
-        (_, _, Family::Krea) => "Krea 2",
-        (_, _, Family::Moss) => "MOSS",
-        (Folder::Loras, _, Family::Other) => "May not fit",
-        (_, _, Family::Other) => "Not Krea 2 or MOSS",
+        (Folder::Loras, LoraRole::Edit, _) => "Task adapter",
+        (_, _, Some(model)) => model.title(),
+        (Folder::Loras, _, None) => "May not fit",
+        (_, _, None) => "Not for bloom",
     }
 }
 

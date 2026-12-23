@@ -1,5 +1,5 @@
-//! Looks for MOSS, which paints a short prompt soft and plain. MOSS's own guide asks for camera,
-//! light and materials in plain words and calls quality tags redundant, so that is what these add.
+//! Looks for MOSS, Flux 2 and Klein, which paint a short prompt soft and plain. Their guides ask for
+//! camera, light and materials in plain words and call quality tags redundant, so that is what these add.
 //! Each PNG stores the name only: to change a look, add a new one, so old images still rerun the same.
 
 pub static STYLES: [(&str, &str); 16] = [
@@ -24,6 +24,84 @@ pub static STYLES: [(&str, &str); 16] = [
 /// Negative tags MOSS's guide recommends. They only count above CFG 1.
 pub const NEGATIVE: &str = "worst quality, bad anatomy, watermark, jpeg artifact";
 
+/// Wording for turning a picture into another medium. Black Forest Labs' guide says to name the look
+/// to turn into, then what must stay. The person can edit the sentence, so it is theirs once picked.
+pub struct Conversion {
+    pub name: &'static str,
+    pub text: &'static str,
+    /// Ends in a photo, where the Anything to Real LoRA can help.
+    pub to_real: bool,
+}
+
+/// The second way to get to a photo with Klein, after the wording alone.
+pub const REAL_LORA: &str = "Flux2 Klein动漫转写实真人 AnythingtoRealCharacters.safetensors";
+
+pub static CONVERSIONS: [Conversion; 9] = [
+    Conversion {
+        name: "Drawing to photo",
+        text: "Turn this drawing into a realistic photograph. Give skin, hair, fabric and surroundings real texture, with natural light and true depth. Keep the composition, poses, expressions, clothing and colours exactly as they are.",
+        to_real: true,
+    },
+    Conversion {
+        name: "Anime to photo",
+        text: "Turn this anime image into a realistic photograph of real people. Give them natural facial proportions, real skin texture, individual strands of hair and real fabric, lit by natural light. Keep the poses, expressions, hairstyles, hair colours, outfits, background and framing exactly as they are.",
+        to_real: true,
+    },
+    Conversion {
+        name: "3D render to photo",
+        text: "Turn this 3D render into a realistic photograph taken with a full-frame camera. Replace smooth computer-generated surfaces with real materials, small imperfections and natural light. Keep the composition, camera angle, shapes, colours and every object in place.",
+        to_real: true,
+    },
+    Conversion {
+        name: "Photo to anime",
+        text: "Turn this photo into an anime illustration with clean line art, flat cel shading and a painted background. Keep each person's pose, expression, hairstyle, hair colour and outfit, and keep the composition and framing exactly as they are.",
+        to_real: false,
+    },
+    Conversion {
+        name: "Photo to illustration",
+        text: "Turn this photo into a hand-painted digital illustration with visible brushwork, confident shapes and rich colour. Keep each person recognisable, and keep the poses, composition and lighting direction exactly as they are.",
+        to_real: false,
+    },
+    Conversion {
+        name: "Photo to 3D render",
+        text: "Turn this photo into a detailed 3D render with physically based materials, soft global illumination and crisp geometry. Keep the composition, camera angle, proportions, colours and every object in place.",
+        to_real: false,
+    },
+    Conversion {
+        name: "Photo to 3D cartoon",
+        text: "Turn this photo into a frame from a 3D animated film, with stylised characters, large expressive eyes, smooth sculpted hair and soft cinematic light. Keep each person recognisable, and keep the poses, outfits, colours and composition exactly as they are.",
+        to_real: false,
+    },
+    Conversion {
+        name: "2D to 3D",
+        text: "Turn this 2D drawing into a 3D render with full volume, realistic shadows and tactile materials. Keep the character design, proportions, colours, pose and composition exactly as they are.",
+        to_real: false,
+    },
+    Conversion {
+        name: "3D to 2D",
+        text: "Turn this 3D image into a 2D illustration with clean line art and flat, simple shading. Keep the character design, proportions, colours, pose and composition exactly as they are.",
+        to_real: false,
+    },
+];
+
+/// The conversion whose wording is in a prompt, as written.
+pub fn conversion_in(prompt: &str) -> Option<&'static Conversion> {
+    CONVERSIONS.iter().find(|c| prompt.contains(c.text))
+}
+
+/// Puts a conversion's wording into a prompt: in place of the last one if it is still as written, or
+/// after whatever else is there. Empty wording takes the last one out.
+pub fn convert(prompt: &str, wording: &str) -> String {
+    if let Some(old) = conversion_in(prompt) {
+        return prompt.replacen(old.text, wording, 1).trim().to_owned();
+    }
+    match prompt.trim() {
+        "" => wording.to_owned(),
+        own if wording.is_empty() => own.to_owned(),
+        own => format!("{own}\n\n{wording}"),
+    }
+}
+
 pub fn text(name: &str) -> Option<&'static str> {
     STYLES.iter().find(|s| s.0 == name).map(|s| s.1)
 }
@@ -35,5 +113,22 @@ pub fn join(a: &str, b: &str) -> String {
         None => b.to_owned(),
         Some('.' | '!' | '?' | '"' | '”' | '。' | '！' | '？') => format!("{a} {b}"),
         Some(_) => format!("{a}. {b}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_replaces_the_last_one_and_keeps_your_words() {
+        let (photo, anime) = (CONVERSIONS[0].text, CONVERSIONS[3].text);
+        assert_eq!(convert("  ", photo), photo);
+        assert_eq!(convert(photo, anime), anime);
+        let mine = convert("Keep the red scarf.", photo);
+        assert_eq!(mine, format!("Keep the red scarf.\n\n{photo}"));
+        assert_eq!(convert(&mine, anime), format!("Keep the red scarf.\n\n{anime}"));
+        assert_eq!(convert(&mine, ""), "Keep the red scarf.");
+        assert_eq!(convert("Keep the red scarf.", ""), "Keep the red scarf.");
     }
 }

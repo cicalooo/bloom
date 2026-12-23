@@ -1,4 +1,4 @@
-//! The list of MOSS boxes on the bench, and their JSON and layout files.
+//! The list of layout boxes on the bench, and their JSON and layout files.
 use super::canvas::{Change, colour};
 use super::{App, Mode};
 use crate::engine::plain;
@@ -17,8 +17,12 @@ impl App {
             }
         }));
         self.canvas.connect_changed(glib::clone!(#[strong(rename_to = app)] self, move |c| {
-            let layout = app.canvas.layout();
-            app.edit(|r| r.layout = layout);
+            let mut layout = app.canvas.layout();
+            app.edit(|r| {
+                // The background is typed on the bench, so the canvas's copy may be old.
+                layout.background = std::mem::take(&mut r.layout.background);
+                r.layout = layout;
+            });
             match c {
                 Change::Moved => {}
                 Change::Selected => {
@@ -43,11 +47,6 @@ impl App {
             }
         }));
 
-        let menu = gio::Menu::new();
-        for (label, action) in [("Edit as JSON", "win.boxes-json"), ("Open a layout", "win.boxes-open"), ("Save this layout", "win.boxes-save"), ("Clear the backdrop", "win.boxes-blank"), ("Remove all boxes", "win.boxes-clear")] {
-            menu.append(Some(label), Some(action));
-        }
-        self.bench.boxes_menu.set_menu_model(Some(&menu));
         let add = |name: &str, f: fn(&Rc<App>)| {
             let a = gio::SimpleAction::new(name, None);
             a.connect_activate(glib::clone!(#[strong(rename_to = app)] self, move |_, _| f(&app)));
@@ -57,7 +56,35 @@ impl App {
         add("boxes-open", |app| app.open_layout());
         add("boxes-save", |app| app.save_layout());
         add("boxes-blank", |app| app.canvas.backdrop.set_paintable(gdk::Paintable::NONE));
-        add("boxes-clear", |app| app.canvas.change(Change::List, |l| l.items.clear()));
+        add("boxes-clear", |app| {
+            app.canvas.change(Change::List, |l| {
+                l.items.clear();
+                l.style_description = None;
+            })
+        });
+        add("boxes-send", |app| app.send_boxes());
+    }
+
+    pub(super) fn fill_boxes_menu(&self) {
+        let send = if self.mode() == Mode::Ideogram { "Send to MOSS" } else { "Send to Ideogram" };
+        let menu = gio::Menu::new();
+        for (label, action) in [("Edit as JSON", "win.boxes-json"), ("Open a layout", "win.boxes-open"), ("Save this layout", "win.boxes-save"), (send, "win.boxes-send"), ("Clear the backdrop", "win.boxes-blank"), ("Remove all boxes", "win.boxes-clear")] {
+            menu.append(Some(label), Some(action));
+        }
+        self.bench.boxes_menu.set_menu_model(Some(&menu));
+    }
+
+    /// Takes the boxes, prompt and size to the other model that reads boxes. Undo there brings its own boxes back.
+    fn send_boxes(self: &Rc<Self>) {
+        let from = self.draft();
+        self.open_mode(if from.mode == Mode::Ideogram { Mode::Moss } else { Mode::Ideogram });
+        self.canvas.remember();
+        self.set_draft(|r| {
+            (r.width, r.height) = (from.width, from.height);
+            r.prompt = from.prompt;
+            r.layout = from.layout;
+        });
+        self.bench.draw_boxes.set_active(true);
     }
 
     fn chosen_row(&self) -> Option<gtk::ListBoxRow> {
@@ -87,7 +114,7 @@ impl App {
             GtkWindowExt::set_focus(&self.window, gtk::Widget::NONE);
         }
         list.remove_all();
-        if self.mode() == Mode::Moss {
+        if self.mode().has_boxes() {
             for n in 0..self.canvas.layout().items.len() {
                 list.append(&self.box_row(n));
             }
@@ -178,7 +205,7 @@ impl App {
         focus.connect_enter(glib::clone!(#[strong(rename_to = app)] self, move |_| app.canvas.select(Some(n))));
         inside.add_controller(focus);
 
-        // Order matters: it is the order MOSS reads the boxes in.
+        // Order matters: it is the order the model reads the boxes in.
         let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
         drag.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&(n as u32).to_value())));
         swatch.add_controller(drag);
@@ -218,12 +245,10 @@ impl App {
         let view = gtk::TextView::builder().monospace(true).wrap_mode(gtk::WrapMode::WordChar).left_margin(12).right_margin(12).top_margin(12).bottom_margin(12).css_classes(["code"]).build();
         view.update_property(&[gtk::accessible::Property::Label("Layout JSON")]);
         let note = gtk::Label::builder().xalign(0.0).wrap(true).margin_start(16).margin_end(16).margin_top(10).margin_bottom(12).css_classes(["note"]).build();
-        let good = if self.draft().style.is_empty() {
-            "This is what MOSS reads. Changes here move the boxes as you type."
-        } else {
-            "MOSS reads this with your style added to the caption. Changes here move the boxes as you type."
-        };
-        note.set_label(good);
+        let r = self.draft();
+        let styled = if r.mode.has_styles() && !r.style.is_empty() { " with your style added to the caption" } else { "" };
+        let good = format!("{} reads this{styled}. Changes here move the boxes as you type.", r.mode.model().title());
+        note.set_label(&good);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build());
         body.append(&note);
@@ -231,7 +256,7 @@ impl App {
 
         let show = glib::clone!(#[strong(rename_to = app)] self, #[weak] view, move || {
             let r = app.draft();
-            let json: serde_json::Value = serde_json::from_str(&r.layout.to_json(&r.prompt, r.width, r.height)).unwrap_or_default();
+            let json: serde_json::Value = serde_json::from_str(&r.layout_json(&r.prompt)).unwrap_or_default();
             view.buffer().set_text(&serde_json::to_string_pretty(&json).unwrap_or_default());
         });
         show();
@@ -239,7 +264,7 @@ impl App {
             // Only typing counts; the refresh below writes here too.
             if view.has_focus() {
                 let text = b.text(&b.start_iter(), &b.end_iter(), false);
-                note.set_label(&app.read_layout(&text).map_or_else(|e| plain(&e), |()| good.into()));
+                note.set_label(&app.read_layout(&text).map_or_else(|e| plain(&e), |()| good.clone()));
             }
         }));
         // Follow the canvas whenever this window is not the one being used.
@@ -273,10 +298,10 @@ impl App {
         }));
     }
 
-    /// Plain MOSS JSON plus the canvas size, so other MOSS tools can open it too.
+    /// The JSON the open model reads plus the canvas size, so other tools for that model can open it too.
     fn write_layout(&self, path: &Path) -> anyhow::Result<()> {
         let r = self.draft();
-        let mut json: serde_json::Value = serde_json::from_str(&r.layout.to_json(&r.prompt, r.width, r.height))?;
+        let mut json: serde_json::Value = serde_json::from_str(&r.layout_json(&r.prompt))?;
         json["width"] = r.width.into();
         json["height"] = r.height.into();
         crate::paths::write_atomic(path, &serde_json::to_vec_pretty(&json)?)
