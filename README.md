@@ -2,6 +2,8 @@
 
 A native Linux app for making, editing and upscaling images on your own GPU. ComfyUI does the work out of sight, so you never see a node graph.
 
+![The bloom window: models along the top, the prompt and settings on the left, the picture area on the right](docs/bloom.png)
+
 It runs Krea 2, MOSS Image, Ideogram 4.6, Flux 2 and Klein 9B. Pick a model at the top, pick what to do with it, write a prompt and press the main button. That button always offers the next real step: set up, download what is missing, or generate.
 
 - [Install](#install)
