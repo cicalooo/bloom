@@ -119,6 +119,7 @@ pub struct App {
     viewer: Viewer,
     tabs: Vec<gtk::ToggleButton>,
     models_button: gtk::ToggleButton,
+    history: gtk::ToggleButton,
     gpu: gtk::Button,
     empty: Flower,
     empty_note: gtk::Label,
@@ -153,6 +154,7 @@ impl App {
         }
         let mode = Mode::ALL.get(settings.mode).copied().unwrap_or(Mode::Krea);
         use_font(&settings.font);
+        let settings_history = settings.history;
         let (engine, events) = Engine::start(settings);
 
         // Header: models on the left, downloads and machine on the right.
@@ -171,6 +173,10 @@ impl App {
         header.pack_start(&switch);
         header.pack_end(&settings_menu);
         header.pack_end(&models_button);
+        let history = gtk::ToggleButton::builder().label("History").active(settings_history).tooltip_text("Show or hide the images you have made").build();
+        let outputs = gtk::Button::builder().icon_name("folder-open-symbolic").tooltip_text("Open the folder your images are saved in").action_name("win.outputs").build();
+        header.pack_end(&outputs);
+        header.pack_end(&history);
         header.pack_end(&gpu);
 
         // Booth: empty, an image, or the box canvas.
@@ -214,6 +220,7 @@ impl App {
         let right = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["booth"]).build();
         right.append(&trouble.root);
         right.append(&over);
+        strip.root.set_visible(settings_history);
         right.append(&strip.root);
 
         let bench = Bench::new();
@@ -226,7 +233,7 @@ impl App {
         let window = gtk::ApplicationWindow::builder().application(gtk_app).title("bloom").default_width(1280).default_height(800).titlebar(&header).child(&pages).build();
 
         let app = Rc::new(App {
-            window, bench, canvas, strip, models, engine, pages, booth, viewer, tabs, models_button, gpu, empty, empty_note, zones,
+            window, bench, canvas, strip, models, engine, pages, booth, viewer, tabs, models_button, history, gpu, empty, empty_note, zones,
             trouble, toast, toast_text,
             toast_timer: RefCell::default(),
             actions_bar, facts, compare, settings_menu,
@@ -828,6 +835,83 @@ impl App {
         self.show_page();
     }
 
+    /// Says what a reset clears, and does it once that is confirmed.
+    fn ask_reset(self: &Rc<Self>, all: bool) {
+        let dir = self.engine.settings.lock().unwrap().outputs.clone();
+        let list = self.engine.rt.spawn_blocking({
+            let dir = dir.clone();
+            move || strip::made(&dir)
+        });
+        glib::spawn_future_local(glib::clone!(#[strong(rename_to = app)] self, async move {
+            let images = list.await.unwrap_or_default();
+            let what = match images.len() {
+                0 => format!("There are no bloom images in {}.", dir.display()),
+                n => format!("{} in {} will move to the trash.", count(n), dir.display()),
+            };
+            let rest = if all {
+                "Settings, prompts, model choices and extra model folders go back to how bloom started. Downloaded models and ComfyUI stay."
+            } else {
+                "Settings, prompts and model choices stay."
+            };
+            let name = if all { "Factory reset" } else { "Partial reset" };
+            let dialog = gtk::AlertDialog::builder()
+                .modal(true)
+                .message(format!("{name}?"))
+                .detail(format!("{what} {rest} Images still being made are stopped."))
+                .buttons(["Cancel", name])
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            if dialog.choose_future(Some(&app.window)).await == Ok(1) {
+                app.reset(images, all).await;
+            }
+        }));
+    }
+
+    /// Clears `images`, and with `all` everything else a person has set. Model files are never touched.
+    async fn reset(self: &Rc<Self>, images: Vec<PathBuf>, all: bool) {
+        self.engine.cancel_all();
+        self.trouble.root.set_reveal_child(false);
+        self.failed.replace(None);
+        self.shown.replace(None);
+        self.display(None, None);
+        let cleared = images.len();
+        let (stayed, why) = self.engine.rt.spawn_blocking(move || {
+            let left = strip::trash(&images);
+            if all {
+                // Copies of dropped and pasted pictures, which only the old prompts used.
+                let copies: Vec<_> = std::fs::read_dir(crate::paths::inputs()).into_iter().flatten().flatten().map(|e| e.path()).collect();
+                strip::trash(&copies);
+            }
+            left
+        }).await.unwrap_or((cleared, None));
+        if all {
+            *self.engine.settings.lock().unwrap() = Settings::default();
+            self.drafts.replace(Mode::ALL.map(Recipe::new).into());
+            use_font("");
+            self.history.set_active(true);
+            let b = &self.bench;
+            b.seed.set_text("");
+            b.keep_seed.set_active(false);
+            b.count.set_value(1.0);
+            b.draw_boxes.set_active(false);
+        } else {
+            // Prompts that started from a cleared image can't use it any more.
+            for r in self.drafts.borrow_mut().iter_mut() {
+                r.sources.retain(|s| s.path.exists());
+                r.follow_source();
+            }
+        }
+        self.open_mode(if all { Mode::Krea } else { self.mode.get() });
+        self.load_history();
+        self.folders_changed();
+        self.toast(&match (stayed, why) {
+            (0, _) if all => "bloom is back to how it started".to_owned(),
+            (0, _) => format!("Moved {} to the trash", count(cleared)),
+            (n, why) => format!("{} could not be moved to the trash. {}", count(n), why.unwrap_or_default()),
+        });
+    }
+
     fn trash(self: &Rc<Self>) {
         let Some(path) = self.shown_path() else { return };
         match gio::File::for_path(&path).trash(gio::Cancellable::NONE) {
@@ -1051,12 +1135,15 @@ impl App {
         }
     }
 
-    /// Shows one of bloom's model folders in the file manager, making it first if need be.
+    /// Shows one of bloom's folders in the file manager, making it first if need be.
     fn open_folder(self: &Rc<Self>, folder: Folder) {
-        let dir = crate::paths::models().join(folder.dirs()[0]);
-        let made = std::fs::create_dir_all(&dir).map_err(|e| e.to_string());
+        self.open_dir(&crate::paths::models().join(folder.dirs()[0]));
+    }
+
+    fn open_dir(self: &Rc<Self>, dir: &Path) {
+        let made = std::fs::create_dir_all(dir).map_err(|e| e.to_string());
         let context = WidgetExt::display(&self.window).app_launch_context();
-        let opened = made.and_then(|()| gio::AppInfo::launch_default_for_uri(&gio::File::for_path(&dir).uri(), Some(&context)).map_err(|e| e.to_string()));
+        let opened = made.and_then(|()| gio::AppInfo::launch_default_for_uri(&gio::File::for_path(dir).uri(), Some(&context)).map_err(|e| e.to_string()));
         if let Err(e) = opened {
             self.toast(&format!("{} can't be opened: {e}", dir.display()));
         }
@@ -1130,6 +1217,13 @@ impl App {
                 app.open_model(model);
             }));
         }
+        self.history.connect_toggled(glib::clone!(#[strong(rename_to = app)] self, move |b| {
+            app.strip.root.set_visible(b.is_active());
+            app.engine.settings.lock().unwrap().history = b.is_active();
+            app.save_session();
+        }));
+        // The strip is not on the Models page.
+        self.models_button.bind_property("active", &self.history, "sensitive").invert_boolean().sync_create().build();
         self.models_button.connect_toggled(glib::clone!(#[strong(rename_to = app)] self, move |b| {
             app.pages.set_visible_child_name(if b.is_active() { "models" } else { "work" });
         }));
@@ -1154,19 +1248,18 @@ impl App {
         let label = |t: &str| gtk::Label::builder().label(t).xalign(0.0).css_classes(["field-name"]).build();
         let folder = gtk::Button::builder().build();
         let args = gtk::Entry::builder().placeholder_text("None").width_chars(36).build();
-        {
-            let s = self.engine.settings.lock().unwrap();
-            folder.set_label(&s.outputs.display().to_string());
-            args.set_text(&s.comfy_args);
-        }
         part.append(&label("Images are saved in"));
         part.append(&folder);
         let fonts = installed_fonts(&self.window);
         let names: Vec<&str> = std::iter::once("Same as the desktop").chain(fonts.iter().copied()).collect();
         let font = gtk::DropDown::from_strings(&names);
         font.update_property(&[gtk::accessible::Property::Label("Font")]);
-        let now = self.engine.settings.lock().unwrap().font.clone();
-        font.set_selected(fonts.iter().position(|f| *f == now).map_or(0, |n| n as u32 + 1));
+        let show = glib::clone!(#[strong(rename_to = app)] self, #[weak] folder, #[weak] args, #[weak] font, #[strong] fonts, move || {
+            let s = app.engine.settings.lock().unwrap().clone();
+            folder.set_label(&s.outputs.display().to_string());
+            args.set_text(&s.comfy_args);
+            font.set_selected(fonts.iter().position(|f| *f == s.font).map_or(0, |n| n as u32 + 1));
+        });
         font.connect_selected_notify(glib::clone!(#[strong(rename_to = app)] self, move |d| {
             let name = d.selected().checked_sub(1).and_then(|n| fonts.get(n as usize)).copied().unwrap_or_default();
             use_font(name);
@@ -1176,7 +1269,22 @@ impl App {
         part.append(&font);
         part.append(&label("Extra ComfyUI arguments, used from the next image"));
         part.append(&args);
+        part.append(&label("Reset"));
+        let resets = gtk::Box::builder().spacing(6).homogeneous(true).build();
+        for (name, about, all) in [
+            ("Partial reset", "Clears your images. Settings, prompts and model choices stay", false),
+            ("Factory reset", "Clears your images, settings, prompts and model choices. Downloaded models stay", true),
+        ] {
+            let b = gtk::Button::builder().label(name).tooltip_text(about).build();
+            b.connect_clicked(glib::clone!(#[strong(rename_to = app)] self, move |_| {
+                app.settings_menu.popdown();
+                app.ask_reset(all);
+            }));
+            resets.append(&b);
+        }
+        part.append(&resets);
         let menu = gtk::Popover::builder().child(&part).build();
+        menu.connect_show(move |_| show());
         self.settings_menu.set_popover(Some(&menu));
         // Taken on close: a change restarts ComfyUI, so half-typed arguments must never reach a queued image.
         menu.connect_closed(glib::clone!(#[strong(rename_to = app)] self, #[weak] args, move |_| {
@@ -1421,6 +1529,10 @@ impl App {
                 open.open_containing_folder(Some(&app.window), gio::Cancellable::NONE, |_| ());
             }
         });
+        add("outputs", |app| {
+            let dir = app.engine.settings.lock().unwrap().outputs.clone();
+            app.open_dir(&dir);
+        });
         add("trash", |app| app.trash());
         let folder = gio::SimpleAction::new("folder", Some(glib::VariantTy::INT32));
         folder.connect_activate(glib::clone!(#[strong(rename_to = app)] self, move |_, n| {
@@ -1617,6 +1729,10 @@ fn put_source(r: &mut Recipe, n: usize, source: Source) {
     let n = n.min(r.sources.len());
     if n < r.sources.len() { r.sources[n] = source } else { r.sources.push(source) }
     r.follow_source();
+}
+
+fn count(images: usize) -> String {
+    if images == 1 { "1 image".into() } else { format!("{images} images") }
 }
 
 fn is_real(l: &LoraUse) -> bool {

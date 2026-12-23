@@ -3,6 +3,8 @@
 # Models and ComfyUI stay in ./install.
 set -e
 cd "$(dirname "$0")/.."
+# bloom keeps everything here once this folder exists. A copy that already lives in the data folder stays there.
+[ -d "${XDG_DATA_HOME:-$HOME/.local/share}/bloom" ] || mkdir -p install
 cargo build --release
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps
 ln -sf "$PWD/target/release/bloom" ~/.local/bin/bloom

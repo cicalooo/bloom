@@ -42,6 +42,8 @@ pub struct Settings {
     pub comfy_args: String,
     /// An interface font by name; empty follows the desktop.
     pub font: String,
+    /// Whether the strip of finished images is on show.
+    pub history: bool,
     /// The benches as they were left, in `Mode` order.
     pub drafts: Vec<Recipe>,
     pub mode: usize,
@@ -56,6 +58,7 @@ impl Default for Settings {
             extra_models: vec![],
             comfy_args: String::new(),
             font: String::new(),
+            history: true,
             drafts: vec![],
             mode: 0,
         }

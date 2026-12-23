@@ -140,6 +140,26 @@ pub fn history(outputs: &Path) -> Vec<PathBuf> {
     all
 }
 
+/// The images in there that bloom made. A chosen folder can hold other pictures, and those are not bloom's to clear.
+pub fn made(outputs: &Path) -> Vec<PathBuf> {
+    history(outputs).into_iter().filter(|p| crate::png_meta::read(p).is_some()).collect()
+}
+
+/// Moves files to the trash, and removes the day folders that leaves empty. Returns how many stayed, and why.
+pub fn trash(files: &[PathBuf]) -> (usize, Option<String>) {
+    let (mut stayed, mut why) = (0, None);
+    for f in files {
+        if let Err(e) = gio::File::for_path(f).trash(gio::Cancellable::NONE) {
+            stayed += 1;
+            why = Some(e.to_string());
+        }
+    }
+    let days: std::collections::BTreeSet<_> = files.iter().filter_map(|f| f.parent()).collect();
+    // Fails on a folder with anything left in it, which is the point.
+    days.into_iter().for_each(|d| _ = std::fs::remove_dir(d));
+    (stayed, why)
+}
+
 fn thumbnail(path: &Path) -> Option<gdk::Texture> {
     let p = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, -1, THUMB * 2, true).ok()?;
     Some(gdk::Texture::for_pixbuf(&p))

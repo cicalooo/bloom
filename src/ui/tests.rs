@@ -134,6 +134,106 @@ fn press(app: &App, key: gdk::Key, mods: gdk::ModifierType) {
     keys.unwrap().emit_by_name::<bool>("key-pressed", &[&glib::translate::IntoGlib::into_glib(key), &0u32, &mods]);
 }
 
+/// The history switch, the images folder, and what each reset clears and keeps.
+fn history_and_resets(app: &Rc<App>, home: &Path) {
+    let out = home.join("cleared");
+    let day = out.join("2026-01-02");
+    let put = |name: &str, bloom: bool| {
+        let path = day.join(name);
+        std::fs::create_dir_all(&day).unwrap();
+        picture(&path, 64, 48);
+        if bloom {
+            let png = png_meta::embed(&std::fs::read(&path).unwrap(), &Recipe::new(Mode::Krea)).unwrap();
+            std::fs::write(&path, png).unwrap();
+        }
+        path
+    };
+    let reset = |all: bool| {
+        let app = app.clone();
+        let images = strip::made(&out);
+        glib::MainContext::default().block_on(async move { app.reset(images, all).await });
+    };
+    app.models_button.set_active(false);
+    app.engine.settings.lock().unwrap().outputs = out.clone();
+
+    app.history.set_active(false);
+    assert!(!app.strip.root.is_visible() && !Settings::load().history);
+    app.history.set_active(true);
+    assert!(app.strip.root.is_visible() && Settings::load().history);
+    app.models_button.set_active(true);
+    assert!(!app.history.is_sensitive());
+    app.models_button.set_active(false);
+    let _ = std::fs::remove_file(home.join("opened"));
+    WidgetExt::activate_action(&app.window, "win.outputs", None).unwrap();
+    wait_for("the images folder opens", || std::fs::read_to_string(home.join("opened")).is_ok_and(|s| s.trim().ends_with("/cleared")));
+
+    // Partial: bloom's images go, someone else's picture and every setting stay.
+    let (mine, theirs) = (put("10-00-00-1.png", true), put("holiday.png", false));
+    let kept = home.join("small.png");
+    app.load_history();
+    wait_for("the history", || app.strip.selection.n_items() == 2);
+    app.engine.settings.lock().unwrap().comfy_args = "--lowvram".into();
+    app.open_mode(Mode::KleinEdit);
+    let source = |p: &Path| Source { path: p.into(), width: 64, height: 48 };
+    app.set_draft(|r| {
+        *r = Recipe { prompt: "keep me".into(), ..Recipe::new(Mode::KleinEdit) };
+        r.sources = vec![source(&mine), source(&kept)];
+    });
+    let answer = |all: bool, button: &str| {
+        app.ask_reset(all);
+        let find = || {
+            let mut found = None;
+            for w in gtk::Window::list_toplevels().into_iter().filter(|w| *w != *app.window.upcast_ref::<gtk::Widget>() && w.is_visible()) {
+                every(&w, &mut |w| found = found.take().or_else(|| w.downcast_ref::<gtk::Button>().filter(|b| b.label().as_deref() == Some(button)).cloned()));
+            }
+            found
+        };
+        wait_for("the question", || find().is_some());
+        find().unwrap().emit_clicked();
+        wait_for("the question closes", || find().is_none());
+    };
+    answer(false, "Cancel");
+    settle(200);
+    assert!(mine.exists() && theirs.exists(), "Cancel cleared something");
+    answer(false, "Partial reset");
+    wait_for("the image is cleared", || !mine.exists() && app.toast_text.label().starts_with("Moved"));
+    assert!(theirs.exists());
+    let trashed = home.join("XDG_DATA_HOME/Trash/files/10-00-00-1.png");
+    assert!(trashed.exists(), "cleared images can be brought back");
+    assert_eq!((app.mode(), app.draft().prompt.as_str()), (Mode::KleinEdit, "keep me"));
+    assert_eq!(app.draft().sources, [source(&kept)], "a cleared picture leaves the prompt that used it");
+    assert_eq!((Settings::load().comfy_args.as_str(), Settings::load().outputs), ("--lowvram", out.clone()));
+    assert_eq!(app.toast_text.label(), "Moved 1 image to the trash");
+
+    // Factory: everything back to the start, except model files.
+    std::fs::remove_file(&theirs).unwrap();
+    put("11-00-00-2.png", true);
+    app.engine.settings.lock().unwrap().extra_models.push(home.join("elsewhere"));
+    app.history.set_active(false);
+    let models = app.lib.borrow().entries.len();
+    let copies = home.join("install/inputs");
+    assert!(models > 0 && copies.read_dir().unwrap().next().is_some());
+    reset(true);
+    wait_for("the library again", || app.lib.borrow().entries.len() == models);
+    assert!(!day.exists() && !copies.exists(), "empty folders go too");
+    let s = Settings::load();
+    assert_eq!((s.comfy_args.as_str(), s.extra_models.len(), s.history, s.mode), ("", 0, true, 0));
+    assert_eq!(s.outputs, Settings::default().outputs);
+    assert!(Mode::ALL.iter().zip(&s.drafts).all(|(m, d)| *d == Recipe::new(*m)), "every bench starts over");
+    assert!(app.mode() == Mode::Krea && app.strip.root.is_visible() && app.bench.text(Mode::Krea).is_empty());
+    app.open_mode(Mode::KleinEdit);
+    assert!(app.bench.text(Mode::KleinEdit).is_empty());
+
+    // Settings shows what is true now, not what it showed before.
+    app.settings_menu.popup();
+    settle(200);
+    let mut said = vec![];
+    every(app.settings_menu.popover().unwrap().upcast_ref(), &mut |w| said.extend(w.downcast_ref::<gtk::Button>().and_then(|b| b.label()).map(String::from)));
+    app.settings_menu.popdown();
+    settle(100);
+    assert!(said.contains(&s.outputs.display().to_string()) && said.contains(&"Partial reset".into()) && said.contains(&"Factory reset".into()), "{said:?}");
+}
+
 /// The model and mode rows, and what is particular to the newer models.
 fn models_and_modes(app: &Rc<App>, home: &Path) {
     let (ctrl, alt) = (gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::ALT_MASK);
@@ -294,6 +394,8 @@ fn the_whole_window() {
     unsafe {
         std::env::set_var("BLOOM_HOME", home.join("install"));
         std::env::remove_var("XDG_CURRENT_DESKTOP");
+        // A factory reset goes back to the default Pictures folder, which must not be the real one.
+        std::env::set_var("HOME", &home);
         for k in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
             std::env::set_var(k, home.join(k));
         }
@@ -305,6 +407,8 @@ fn the_whole_window() {
     std::fs::create_dir_all(home.join("XDG_CONFIG_HOME")).unwrap();
     std::fs::write(apps.join("files.desktop"), format!("[Desktop Entry]\nType=Application\nName=Files\nExec=/bin/sh {} %u\nMimeType=inode/directory;\n", home.join("files.sh").display())).unwrap();
     std::fs::write(home.join("XDG_CONFIG_HOME/mimeapps.list"), "[Default Applications]\ninode/directory=files.desktop\n").unwrap();
+    std::fs::write(home.join("XDG_CONFIG_HOME/user-dirs.dirs"), "XDG_PICTURES_DIR=\"$HOME/Pictures\"\n").unwrap();
+    assert!(Settings::default().outputs.starts_with(&home), "the tests would reach real pictures in {}", Settings::default().outputs.display());
     gtk::init().unwrap();
     let css: Rc<RefCell<Vec<String>>> = Rc::default();
     load_look(glib::clone!(#[strong] css, move |e| css.borrow_mut().push(e)));
@@ -687,6 +791,7 @@ fn the_whole_window() {
         wrong[was..].iter_mut().for_each(|w| w.push_str(&format!(" ({font} {width}×{height})", width = app.window.width(), height = app.window.height())));
         check_title_bar(&app);
     }
+    history_and_resets(&app, &home);
     if let Ok(file) = std::env::var("BLOOM_UI_DUMP") {
         std::fs::write(file, dump).unwrap();
     }
