@@ -47,7 +47,7 @@ Ideogram and Klein ask you to accept their terms first. The Models page links to
 
 | Model | Create | Edit | Upscale | Steps |
 | --- | --- | --- | --- | --- |
-| Krea 2 | yes | yes, with three adapters | | 2, 4, **8**, 52 |
+| Krea 2 | styles | yes, with three adapters | | 2, 4, **8**, 52 |
 | MOSS | boxes, styles | | | 4, **8**, 25, 50 |
 | Ideogram 4.6 | boxes, magic prompt | up to 2 pictures | yes | 3, **12** |
 | Flux 2 | styles | up to 2 pictures, Convert | | **8**, 20 |
@@ -72,7 +72,7 @@ Ideogram, Klein and Flux 2 are licensed for non-commercial use only. Every model
 
 Makes a picture from a prompt. Add a **start image** to work from a picture you have; **Change** sets how far to move away from it.
 
-- **Styles** (MOSS, Flux 2, Klein) add camera, light and detail to a short prompt. There are 16, from film still to ink and watercolour.
+- **Styles** (Krea 2, MOSS, Flux 2, Klein) add camera, light and detail to a short prompt. There are 16, from film still to ink and watercolour.
 - **Boxes** (MOSS, Ideogram) let you draw where objects, people and text go. Turn on Draw boxes, drag on the canvas and describe each box. You can trace over a picture, edit the layout as JSON, save it, or send it from one model to the other.
 - **Magic prompt** (Ideogram) writes your prompt out in full before drawing. It is left out when there are boxes, because it would drop their positions.
 

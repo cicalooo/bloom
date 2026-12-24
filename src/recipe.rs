@@ -131,7 +131,7 @@ impl Mode {
     }
 
     pub fn has_styles(self) -> bool {
-        matches!(self, Mode::Moss | Mode::Flux2 | Mode::Klein)
+        matches!(self, Mode::Krea | Mode::Moss | Mode::Flux2 | Mode::Klein)
     }
 
     /// Whether the wording helpers for changing the medium of a picture apply.
@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn styles_reach_moss_alone_and_in_the_right_place() {
+    fn styles_reach_the_modes_that_have_them_and_in_the_right_place() {
         let mut r = Recipe { prompt: "a fox in snow".into(), style: "Macro photo".into(), ..Recipe::new(Mode::Moss) };
         assert!(r.model_prompt().starts_with("a fox in snow. A macro photograph"));
         assert_eq!(r.model_negative(), styles::NEGATIVE);
@@ -608,7 +608,9 @@ mod tests {
         assert!(json["summary"]["caption"].as_str().unwrap().contains("macro photograph"));
         r.style = "no longer here".into();
         assert!(!r.model_prompt().contains("macro") && r.model_negative().is_empty());
-        let krea = Recipe { style: "Macro photo".into(), mode: Mode::Krea, ..r };
+        let mut krea = Recipe { style: "Macro photo".into(), mode: Mode::Krea, ..r };
+        assert!(krea.model_prompt().starts_with("a fox in snow. A macro photograph") && krea.model_negative().is_empty());
+        krea.mode = Mode::Edit;
         assert_eq!(krea.model_prompt(), "a fox in snow");
         assert_eq!(styles::join("says \"HI\"", "B."), "says \"HI\" B.");
         assert_eq!(styles::join(" ", "B."), "B.");

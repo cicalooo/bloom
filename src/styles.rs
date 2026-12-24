@@ -1,4 +1,4 @@
-//! Looks for MOSS, Flux 2 and Klein, which paint a short prompt soft and plain. Their guides ask for
+//! Looks for Krea 2, MOSS, Flux 2 and Klein, which paint a short prompt soft and plain. Their guides ask for
 //! camera, light and materials in plain words and call quality tags redundant, so that is what these add.
 //! Each PNG stores the name only: to change a look, add a new one, so old images still rerun the same.
 
