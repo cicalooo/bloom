@@ -20,6 +20,9 @@ pub enum Mode {
     Flux2Edit,
     Klein,
     KleinEdit,
+    Qwen,
+    QwenEdit,
+    QwenUpscale,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +32,8 @@ pub enum Model {
     Ideogram,
     Flux2,
     Klein,
+    /// Qwen Image 2.1.
+    Qwen,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,7 +44,7 @@ pub enum Task {
 }
 
 impl Model {
-    pub const ALL: [Model; 5] = [Model::Krea, Model::Moss, Model::Ideogram, Model::Flux2, Model::Klein];
+    pub const ALL: [Model; 6] = [Model::Krea, Model::Moss, Model::Ideogram, Model::Flux2, Model::Klein, Model::Qwen];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -48,6 +53,7 @@ impl Model {
             Model::Ideogram => "Ideogram",
             Model::Flux2 => "Flux 2",
             Model::Klein => "Klein",
+            Model::Qwen => "Qwen",
         }
     }
 
@@ -55,7 +61,7 @@ impl Model {
         match self {
             Model::Krea => "qwen3vl_4b_int8_convrot.safetensors",
             Model::Moss => "qwen3.5_9b_w4a8_gptq.safetensors",
-            Model::Ideogram => "qwen3vl_8b_int8_convrot.safetensors",
+            Model::Ideogram | Model::Qwen => "qwen3vl_8b_int8_convrot.safetensors",
             Model::Flux2 => "mistral_3_small_flux2_fp4_mixed.safetensors",
             Model::Klein => "qwen_3_8b_fp8mixed.safetensors",
         }
@@ -66,7 +72,7 @@ impl Model {
         match self {
             Model::Krea => "qwen3vl_4b",
             Model::Moss => "qwen3.5_9b",
-            Model::Ideogram => "qwen3vl_8b",
+            Model::Ideogram | Model::Qwen => "qwen3vl_8b",
             Model::Flux2 => "mistral_3_small_flux2",
             Model::Klein => "qwen_3_8b",
         }
@@ -78,6 +84,8 @@ impl Model {
             // Black Forest Labs' small decoder, which Comfy's Klein workflow uses too.
             Model::Moss | Model::Klein => "flux2-vae_small.safetensors",
             Model::Ideogram | Model::Flux2 => "flux2-vae.safetensors",
+            // Qwen's own decoder leaves a faint checkerboard on flat areas. This one was tuned to remove it.
+            Model::Qwen => "texture_fix_vae_for_qwen_image_2.1_bf16.safetensors",
         }
     }
 }
@@ -95,9 +103,9 @@ impl Task {
 }
 
 impl Mode {
-    pub const ALL: [Mode; 10] = [
+    pub const ALL: [Mode; 13] = [
         Mode::Krea, Mode::Moss, Mode::Edit, Mode::Ideogram, Mode::IdeogramEdit, Mode::IdeogramUpscale,
-        Mode::Flux2, Mode::Flux2Edit, Mode::Klein, Mode::KleinEdit,
+        Mode::Flux2, Mode::Flux2Edit, Mode::Klein, Mode::KleinEdit, Mode::Qwen, Mode::QwenEdit, Mode::QwenUpscale,
     ];
 
     pub fn model(self) -> Model {
@@ -107,13 +115,14 @@ impl Mode {
             Mode::Ideogram | Mode::IdeogramEdit | Mode::IdeogramUpscale => Model::Ideogram,
             Mode::Flux2 | Mode::Flux2Edit => Model::Flux2,
             Mode::Klein | Mode::KleinEdit => Model::Klein,
+            Mode::Qwen | Mode::QwenEdit | Mode::QwenUpscale => Model::Qwen,
         }
     }
 
     pub fn task(self) -> Task {
         match self {
-            Mode::Edit | Mode::IdeogramEdit | Mode::Flux2Edit | Mode::KleinEdit => Task::Edit,
-            Mode::IdeogramUpscale => Task::Upscale,
+            Mode::Edit | Mode::IdeogramEdit | Mode::Flux2Edit | Mode::KleinEdit | Mode::QwenEdit => Task::Edit,
+            Mode::IdeogramUpscale | Mode::QwenUpscale => Task::Upscale,
             _ => Task::Create,
         }
     }
@@ -126,23 +135,33 @@ impl Mode {
         self.task() == Task::Edit
     }
 
+    /// How many pictures it takes in.
+    pub fn pictures(self) -> usize {
+        match self {
+            Mode::QwenEdit => 10,
+            m if m.edits() => 2,
+            _ => 1,
+        }
+    }
+
+    /// Whether there are boxes to draw: a layout for MOSS and Ideogram, areas to change for Qwen's edits.
     pub fn has_boxes(self) -> bool {
-        matches!(self, Mode::Moss | Mode::Ideogram)
+        matches!(self, Mode::Moss | Mode::Ideogram | Mode::QwenEdit)
     }
 
     pub fn has_styles(self) -> bool {
-        matches!(self, Mode::Krea | Mode::Moss | Mode::Flux2 | Mode::Klein)
+        matches!(self, Mode::Krea | Mode::Moss | Mode::Flux2 | Mode::Klein | Mode::Qwen)
     }
 
     /// Whether the wording helpers for changing the medium of a picture apply.
     pub fn converts(self) -> bool {
-        matches!(self, Mode::Flux2Edit | Mode::KleinEdit)
+        matches!(self, Mode::Flux2Edit | Mode::KleinEdit | Mode::QwenEdit)
     }
 
     /// Whether a CFG above 1 brings in a negative prompt. Flux 2 uses the number as its guidance,
     /// Ideogram has neither, and Krea 2's edit nodes write their own.
     pub fn takes_negative(self) -> bool {
-        matches!(self, Mode::Krea | Mode::Moss | Mode::Klein | Mode::KleinEdit)
+        matches!(self, Mode::Krea | Mode::Moss | Mode::Klein | Mode::KleinEdit | Mode::Qwen | Mode::QwenEdit)
     }
 }
 
@@ -234,6 +253,10 @@ pub struct Edit {
     pub place: usize,
     pub place_a: usize,
     pub match_source: bool,
+    /// Qwen: add the LoRA that stops the picture drifting.
+    pub hold_still: bool,
+    /// Qwen: keep the picture as it is and fill the space around it.
+    pub extend: bool,
 }
 
 impl Default for Edit {
@@ -246,6 +269,8 @@ impl Default for Edit {
             place: 0,
             place_a: 0,
             match_source: true,
+            hold_still: false,
+            extend: false,
         }
     }
 }
@@ -259,6 +284,8 @@ pub struct Speed {
     pub model: &'static str,
     pub lora: Option<&'static str>,
     pub skip_layer: bool,
+    /// The exact noise levels a few-step model was trained at, where a scheduler has no way to make them.
+    pub sigmas: Option<&'static str>,
     pub about: &'static str,
 }
 
@@ -267,7 +294,7 @@ const KREA_RAW: &str = "krea2_raw_int8_convrot.safetensors";
 const MOSS_SFT: &str = "moss_image_sft_int8_convrot.safetensors";
 
 const fn speed(steps: u32, cfg: f64, model: &'static str, lora: Option<&'static str>, about: &'static str) -> Speed {
-    Speed { steps, cfg, sampler: "euler", model, lora, skip_layer: false, about }
+    Speed { steps, cfg, sampler: "euler", model, lora, skip_layer: false, sigmas: None, about }
 }
 
 static KREA: [Speed; 4] = [
@@ -305,6 +332,31 @@ static KLEIN: [Speed; 2] = [
     speed(4, 1.0, KLEIN_9B, None, "Klein as it ships"),
     speed(20, 5.0, KLEIN_BASE, None, "Klein Base, uses the negative prompt"),
 ];
+const QWEN_TURBO: &str = "qwen_image_2.1_turbo_int8_convrot.safetensors";
+const QWEN_FULL: &str = "qwen_image_2.1_int8_convrot.safetensors";
+pub const EXTEND_TURBO: &str = "p_q_image_2.1_outpaint_turbo_v0.2.safetensors";
+pub const EXTEND_SIX: &str = "p_q_image_2.1_outpaint_6_steps_v0.2.safetensors";
+pub const EXTEND_FULL: &str = "p_q_image_2.1_outpaint_base_v0.1.safetensors";
+pub const HOLD_STILL_LORA: &str = "qwen-image-2.1-consistency.safetensors";
+pub const RESTORE_LORA: &str = "qwen-image-2.1-restore.safetensors";
+// The wording below is from Qwen's card, Comfy's template, and the cards of the Extend and Restore LoRAs.
+const SEE_THROUGH: (&str, &str) = ("This is an RGBA image with transparency.", "The image has alpha channel and the background is transparent.");
+const CUT_OUT: &str = "Remove the background, and output a PNG image";
+const EXTEND_PROMPT: &str = "Outpaint the image: replace the solid gray areas with a seamless continuation of the scene, keeping the existing picture unchanged.";
+const RESTORE_PROMPT: &str = "Restore the photo: remove blur, noise and compression artifacts and recover sharp, natural detail, keeping the same composition, people and colors.";
+const RESTORE_PRINT_PROMPT: &str = "Restore the old photo: remove scratches, dust, fading and grain and recover sharp, natural detail and color, keeping the same composition and people.";
+
+const fn qwen_six(lora: &'static str, about: &'static str) -> Speed {
+    Speed { sigmas: Some("1.0, 0.961054, 0.918949, 0.769302, 0.545554, 0.222292, 0"), ..speed(6, 1.0, QWEN_FULL, Some(lora), about) }
+}
+const QWEN_EIGHT: Speed = Speed {
+    sigmas: Some("1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"),
+    ..speed(8, 1.0, QWEN_TURBO, None, "Turbo as Qwen ships it")
+};
+const QWEN_25: Speed = speed(25, 1.0, QWEN_FULL, None, "The full model. Raise CFG to use the negative prompt");
+static QWEN: [Speed; 3] = [qwen_six("p_q_image_2.1_6_steps_upsampled_v0.2_comfyui_bf16.safetensors", "Fills out short prompts by itself, best at 1 MP"), QWEN_EIGHT, QWEN_25];
+static QWEN_EDIT: [Speed; 3] = [qwen_six("p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors", "Quick, best at 1 MP with up to 3 images"), QWEN_EIGHT, QWEN_25];
+static QWEN_RESTORE: [Speed; 2] = [QWEN_EIGHT, QWEN_25];
 static EDIT: [Speed; 2] = [
     speed(8, 1.0, KREA_TURBO, None, "Turbo, right for most edits"),
     speed(20, 3.0, KREA_RAW, None, "Krea 2 Raw, better at removing things"),
@@ -319,6 +371,9 @@ pub fn speeds(mode: Mode) -> &'static [Speed] {
         Mode::IdeogramUpscale => &UPSCALE,
         Mode::Flux2 | Mode::Flux2Edit => &FLUX2,
         Mode::Klein | Mode::KleinEdit => &KLEIN,
+        Mode::Qwen => &QWEN,
+        Mode::QwenEdit => &QWEN_EDIT,
+        Mode::QwenUpscale => &QWEN_RESTORE,
     }
 }
 
@@ -351,11 +406,13 @@ pub struct Source {
 pub struct Upscale {
     pub strength: f64,
     pub megapixels: f64,
+    /// Qwen: also take out the scratches and fading of an old print.
+    pub old_print: bool,
 }
 
 impl Default for Upscale {
     fn default() -> Self {
-        Self { strength: 1.0, megapixels: 4.0 }
+        Self { strength: 1.0, megapixels: 4.0, old_print: false }
     }
 }
 
@@ -386,7 +443,7 @@ pub struct Recipe {
     pub convert: String,
     pub layout: Layout,
     pub edit: Edit,
-    /// Edit: the image and an optional second reference. Elsewhere: the start image.
+    /// Edit: the image and any references. Elsewhere: the start image.
     pub sources: Vec<Source>,
     /// How far to move away from a start image; 1.0 ignores it.
     pub change: f64,
@@ -395,6 +452,8 @@ pub struct Recipe {
     /// Ideogram edits: put back the pixels the edit did not touch.
     pub snapback: bool,
     pub upscale: Upscale,
+    /// Qwen: a see-through background.
+    pub transparent: bool,
 }
 
 impl Default for Recipe {
@@ -430,7 +489,8 @@ impl Recipe {
             change: 0.6,
             magic: true,
             snapback: true,
-            upscale: Upscale::default(),
+            upscale: Upscale { megapixels: if mode == Mode::QwenUpscale { 2.0 } else { 4.0 }, ..Upscale::default() },
+            transparent: false,
         };
         r.set_speed(default_speed(mode));
         r
@@ -455,14 +515,35 @@ impl Recipe {
         speeds(self.mode).iter().position(|s| s.steps == self.steps && s.lora == self.speed_lora.as_deref())
     }
 
+    /// The noise levels this recipe has to run at, unless it was tuned away from them or skips the first ones.
+    pub fn sigmas(&self) -> Option<&'static str> {
+        let whole = self.mode.task() != Task::Create || self.sources.is_empty();
+        self.speed().filter(|_| whole).and_then(|n| speeds(self.mode)[n].sigmas)
+    }
+
     /// The text the model reads: the plain prompt, or the layout JSON once there are boxes.
     pub fn model_prompt(&self) -> String {
-        if self.mode == Mode::IdeogramUpscale {
-            return UPSCALE_PROMPT.into();
+        match self.mode {
+            Mode::IdeogramUpscale => return UPSCALE_PROMPT.into(),
+            Mode::QwenUpscale => return if self.upscale.old_print { RESTORE_PRINT_PROMPT } else { RESTORE_PROMPT }.into(),
+            Mode::QwenEdit => return self.qwen_edit_prompt(),
+            _ => {}
         }
         let look = styles::text(&self.style).filter(|_| self.mode.has_styles());
         let prompt = look.map_or_else(|| self.prompt.clone(), |look| styles::join(&self.prompt, look));
+        if self.mode == Mode::Qwen && self.see_through() {
+            return styles::join(&styles::join(SEE_THROUGH.0, &prompt), SEE_THROUGH.1);
+        }
         if self.boxed() { self.layout_json(&prompt) } else { prompt }
+    }
+
+    fn qwen_edit_prompt(&self) -> String {
+        let own = self.prompt.trim();
+        if self.extends() {
+            return if own.is_empty() { EXTEND_PROMPT.into() } else { format!("{EXTEND_PROMPT} Scene: {own}") };
+        }
+        let prompt = if self.marks() { self.layout.to_marks(own) } else { own.to_owned() };
+        if self.see_through() { styles::join(&prompt, CUT_OUT) } else { prompt }
     }
 
     /// The boxes in the format of the open model.
@@ -484,8 +565,38 @@ impl Recipe {
         }
     }
 
+    /// Whether the prompt goes in as a layout.
     pub fn boxed(&self) -> bool {
-        self.mode.has_boxes() && self.layout.has_boxes()
+        self.mode.has_boxes() && !self.mode.edits() && self.layout.has_boxes()
+    }
+
+    /// Whether the first picture goes in with areas outlined. They are drawn on its own shape, so only then.
+    pub fn marks(&self) -> bool {
+        self.mode == Mode::QwenEdit && self.edit.match_source && self.layout.has_boxes()
+    }
+
+    /// Whether the result keeps its transparency. Everything else comes out opaque.
+    pub fn see_through(&self) -> bool {
+        self.transparent && matches!(self.mode, Mode::Qwen | Mode::QwenEdit) && !self.extends()
+    }
+
+    /// Whether new space is added around the picture.
+    pub fn extends(&self) -> bool {
+        self.mode == Mode::QwenEdit && self.edit.extend && !self.edit.match_source
+    }
+
+    /// The size of the picture inside the larger canvas. It shrinks to fit, and is never enlarged.
+    pub fn inset(&self) -> Option<(u32, u32)> {
+        let src = self.sources.first().filter(|_| self.extends())?;
+        let (w, h) = (src.width.max(1) as f64, src.height.max(1) as f64);
+        let scale = (self.width as f64 / w).min(self.height as f64 / h).min(1.0);
+        let side = |v: f64, most: u32| ((v * scale).round() as u32).clamp(1, most);
+        Some((side(w, self.width), side(h, self.height)))
+    }
+
+    /// How much of the larger canvas the picture fills, from 0 to 1.
+    pub fn filled(&self) -> Option<f64> {
+        self.inset().map(|(w, h)| (w * h) as f64 / (self.width * self.height).max(1) as f64)
     }
 
     /// The LoRA this task cannot do without, by the start of its file name.
@@ -493,6 +604,14 @@ impl Recipe {
         match self.mode {
             Mode::Edit => Some(self.edit.lora.stem()),
             Mode::IdeogramUpscale => Some(UPSCALE_LORA),
+            Mode::QwenUpscale => Some(RESTORE_LORA),
+            // One for each way to run the model, because each was trained on that one.
+            Mode::QwenEdit if self.extends() => Some(match self.speed_lora {
+                Some(_) => EXTEND_SIX,
+                None if self.model.to_lowercase().contains("turbo") => EXTEND_TURBO,
+                None => EXTEND_FULL,
+            }),
+            Mode::QwenEdit if self.edit.hold_still => Some(HOLD_STILL_LORA),
             _ => None,
         }
     }
@@ -511,9 +630,11 @@ impl Recipe {
     pub fn follow_source(&mut self) {
         let Some(src) = self.sources.first() else { return };
         (self.width, self.height) = match self.mode {
-            Mode::IdeogramUpscale => size_up(src, self.upscale.megapixels),
-            // Ideogram reads its reference in tiles of 32 pixels.
-            Mode::IdeogramEdit if self.edit.match_source => fit(src, 2.0, 32, 256),
+            Mode::IdeogramUpscale => size_up(src, self.upscale.megapixels, 16),
+            Mode::QwenUpscale => size_up(src, self.upscale.megapixels, 32),
+            // Ideogram and Qwen read their references in tiles of 32 pixels.
+            Mode::IdeogramEdit | Mode::QwenEdit if self.edit.match_source => fit(src, 2.0, 32, 256),
+            Mode::QwenEdit => (self.width / 32 * 32, self.height / 32 * 32),
             m if m.edits() && self.edit.match_source => size_like(src),
             _ => return,
         };
@@ -524,7 +645,11 @@ impl Recipe {
         match self.mode.task() {
             Task::Upscale => self.sources.is_empty().then_some("Add an image to upscale first"),
             Task::Edit if self.sources.is_empty() => Some("Add an image to edit first"),
-            Task::Edit => self.prompt.trim().is_empty().then_some("Say what to change first"),
+            // The Extend LoRAs were made for pictures that fill up to nine tenths.
+            Task::Edit if self.extends() => self.filled().is_some_and(|f| f > 0.9).then_some("Pick another shape or a larger size first, to make room"),
+            Task::Edit if !self.prompt.trim().is_empty() => None,
+            Task::Edit if self.marks() => self.layout.unsaid().then_some("Say what to change in each area first"),
+            Task::Edit => (!self.see_through()).then_some("Say what to change first"),
             Task::Create => (self.prompt.trim().is_empty() && !self.boxed()).then_some("Write a prompt first"),
         }
     }
@@ -553,10 +678,10 @@ pub fn size_like(src: &Source) -> (u32, u32) {
 }
 
 /// An upscale's output size. Pictures come in at 2 MP or less, so every choice is larger.
-fn size_up(src: &Source, megapixels: f64) -> (u32, u32) {
+fn size_up(src: &Source, megapixels: f64, step: u32) -> (u32, u32) {
     let (w, h) = (src.width.max(1) as f64, src.height.max(1) as f64);
     let scale = (megapixels * MP / (w * h)).sqrt();
-    let snap = |v: f64| ((v * scale / 16.0) as u32 * 16).max(256);
+    let snap = |v: f64| ((v * scale) as u32 / step * step).max(256);
     (snap(w), snap(h))
 }
 
@@ -575,6 +700,13 @@ mod tests {
             assert_eq!(serde_json::from_str::<Recipe>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
             assert_eq!(Mode::of(m.model(), m.task()), Some(m));
         }
+        assert_eq!(Mode::KleinEdit as usize, 9, "the newer ones come after it");
+        let mut klein = serde_json::to_value(Recipe::new(Mode::KleinEdit)).unwrap();
+        klein.as_object_mut().unwrap().remove("transparent");
+        for (part, key) in [("edit", "hold_still"), ("edit", "extend"), ("upscale", "old_print")] {
+            klein[part].as_object_mut().unwrap().remove(key).unwrap();
+        }
+        assert_eq!(serde_json::from_value::<Recipe>(klein).unwrap(), Recipe::new(Mode::KleinEdit));
     }
 
     #[test]
@@ -587,8 +719,38 @@ mod tests {
         assert_eq!(with(Mode::KleinEdit, 1000, 700), (992, 688));
         assert_eq!(with(Mode::IdeogramEdit, 1000, 700), (992, 672));
         assert_eq!(with(Mode::Klein, 1000, 700), (1024, 1024), "a start image leaves the size alone");
+        assert_eq!(with(Mode::QwenEdit, 1000, 700), (992, 672));
         let (w, h) = with(Mode::IdeogramUpscale, 640, 480);
         assert!((w * h) as f64 > 3.9 * MP && (w * h) as f64 <= 4.0 * MP && w % 16 == 0 && h % 16 == 0, "{w} × {h}");
+    }
+
+    #[test]
+    fn qwen_edits_say_what_is_missing() {
+        let picture = Source { path: "a.png".into(), width: 1000, height: 1000 };
+        let r = Recipe { sources: vec![picture], ..Recipe::new(Mode::QwenEdit) };
+        assert!(r.blocker().is_some());
+        assert_eq!(Recipe { transparent: true, ..r.clone() }.blocker(), None);
+
+        let mut marked = r.clone();
+        marked.layout.items = vec![Default::default(); 2];
+        marked.layout.items[0].caption = "a hat".into();
+        assert!(marked.marks() && !marked.boxed() && marked.blocker().unwrap().contains("each area"));
+        marked.layout.items[1].hidden = true;
+        assert_eq!(marked.blocker(), None);
+        marked.edit.match_source = false;
+        assert!(!marked.marks() && marked.model_prompt().is_empty(), "areas belong to the picture's own shape");
+
+        let mut wide = r;
+        (wide.edit.extend, wide.edit.match_source) = (true, false);
+        (wide.width, wide.height) = (992, 992);
+        assert!(wide.blocker().unwrap().contains("make room"));
+        (wide.sources[0].width, wide.sources[0].height, wide.width, wide.height) = (800, 600, 800, 576);
+        assert!(wide.blocker().unwrap().contains("make room"), "the sliver left by rounding is not room");
+        (wide.sources[0].width, wide.sources[0].height) = (1000, 1000);
+        (wide.width, wide.height) = (1024, 512);
+        assert_eq!((wide.inset(), wide.filled(), wide.blocker()), (Some((512, 512)), Some(0.5), None));
+        (wide.width, wide.height) = (2048, 1024);
+        assert_eq!(wide.inset(), Some((1000, 1000)), "never enlarged");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The list of layout boxes on the bench, and their JSON and layout files.
-use super::canvas::{Change, colour};
+use super::canvas::Change;
 use super::{App, Mode};
 use crate::engine::plain;
 use crate::layout::{Label, Layout};
@@ -131,9 +131,9 @@ impl App {
 
     fn box_row(self: &Rc<Self>, n: usize) -> gtk::ListBoxRow {
         let item = self.canvas.layout().items[n].clone();
+        let (marks, (r, g, b)) = (self.canvas.marks(), self.canvas.colour(n));
         let swatch = gtk::DrawingArea::builder().content_width(16).content_height(20).valign(gtk::Align::Center).tooltip_text("Drag to change the order").cursor(&gdk::Cursor::from_name("grab", None).unwrap()).build();
         swatch.set_draw_func(move |area, cr, w, h| {
-            let (r, g, b) = colour(n);
             cr.set_source_rgb(r, g, b);
             let _ = cr.paint();
             // The same number the canvas shows.
@@ -149,11 +149,16 @@ impl App {
         let hide = gtk::ToggleButton::builder().icon_name("view-conceal-symbolic").tooltip_text("Leave this box out").active(item.hidden).css_classes(["quiet"]).build();
         let lock = gtk::ToggleButton::builder().icon_name("changes-prevent-symbolic").tooltip_text("Lock in place").active(item.locked).css_classes(["quiet"]).build();
         let remove = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Remove this box").css_classes(["quiet"]).build();
-        let caption = gtk::Entry::builder().hexpand(true).text(&item.caption).placeholder_text(if item.label == Label::Text { "How the words look" } else { "What goes here" }).build();
+        let caption = gtk::Entry::builder().hexpand(true).text(&item.caption).placeholder_text(match item.label {
+            _ if marks => "What to change here",
+            Label::Text => "How the words look",
+            _ => "What goes here",
+        }).build();
         caption.update_property(&[gtk::accessible::Property::Label("Caption")]);
         // One line holds what matters; the rest shows only for the chosen box.
         let (top, details) = (gtk::Box::builder().spacing(4).build(), gtk::Box::builder().spacing(4).margin_start(12).margin_top(2).build());
         top.append(&swatch);
+        kind.set_visible(!marks);
         details.append(&kind);
         details.append(&lock);
         if item.label == Label::Text {

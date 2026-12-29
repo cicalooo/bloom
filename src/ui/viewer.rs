@@ -92,16 +92,30 @@ impl WidgetImpl for Inner {
         let size = (image.width() as f64 * scale, image.height() as f64 * scale);
         let rect = graphene::Rect::new(x as f32, y as f32, size.0 as f32, size.1 as f32);
         let filter = if scale >= 3.0 { gsk::ScalingFilter::Nearest } else { gsk::ScalingFilter::Trilinear };
+        checkerboard(s, &rect);
         s.append_scaled_texture(&image, filter, &rect);
         if let (Some(split), Some(before)) = (self.split.get(), self.before.borrow().as_ref()) {
             let at = x + size.0 * split;
             s.push_clip(&graphene::Rect::new(x as f32, y as f32, (at - x) as f32, size.1 as f32));
+            checkerboard(s, &rect);
             s.append_scaled_texture(before, filter, &rect);
             s.pop();
             let line = graphene::Rect::new(at as f32 - 1.5, y as f32, 3.0, size.1 as f32);
             s.append_color(&me.color(), &line);
         }
     }
+}
+
+/// Goes under every image, and shows only through transparent ones.
+fn checkerboard(s: &gtk::Snapshot, area: &graphene::Rect) {
+    const CELL: f32 = 8.0;
+    let at = |col: f32, row: f32, side: f32| graphene::Rect::new(area.x() + col * CELL, area.y() + row * CELL, side * CELL, side * CELL);
+    let grey = |v: f32| gdk::RGBA::new(v, v, v, 1.0);
+    s.push_repeat(area, Some(&at(0.0, 0.0, 2.0)));
+    s.append_color(&grey(0.2), &at(0.0, 0.0, 2.0));
+    s.append_color(&grey(0.28), &at(0.0, 0.0, 1.0));
+    s.append_color(&grey(0.28), &at(1.0, 1.0, 1.0));
+    s.pop();
 }
 
 glib::wrapper! {

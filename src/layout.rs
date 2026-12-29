@@ -1,7 +1,9 @@
 //! Layout boxes, and the JSON that MOSS and Ideogram were each trained to read.
 use anyhow::{Context, Result, bail};
+use gtk::gdk_pixbuf::Pixbuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +68,11 @@ pub struct Layout {
     pub style_description: Option<Value>,
 }
 
+/// The outlines that show Qwen where to edit, by the names its prompt calls them.
+/// shortcut: a seventh area is red again, so its words fit two areas. Add colours if anyone draws that many.
+pub const MARKS: [(&str, [u8; 3]); 6] =
+    [("red", [255, 0, 0]), ("blue", [0, 120, 255]), ("green", [0, 200, 0]), ("yellow", [255, 230, 0]), ("magenta", [255, 0, 255]), ("cyan", [0, 255, 255])];
+
 /// A box as Ideogram reads it: top, left, bottom, right, on a grid of 1000 each way.
 pub fn ideogram_box(r: &Rect, width: u32, height: u32) -> [i32; 4] {
     let grid = |v: i32, side: u32| (v as f64 * 1000.0 / side.max(1) as f64).round().clamp(0.0, 1000.0) as i32;
@@ -128,6 +135,60 @@ impl Layout {
         }
         out.insert("compositional_deconstruction".into(), json!({ "background": background, "elements": elements }));
         Value::Object(out).to_string()
+    }
+
+    fn marks(&self) -> impl Iterator<Item = (&Item, (&'static str, [u8; 3]))> {
+        self.items.iter().zip(MARKS.into_iter().cycle()).filter(|(i, _)| !i.hidden)
+    }
+
+    /// Whether an area has no words of its own.
+    pub fn unsaid(&self) -> bool {
+        self.marks().any(|(i, _)| i.caption.trim().is_empty())
+    }
+
+    /// The prompt for a picture with these areas outlined on it.
+    pub fn to_marks(&self, prompt: &str) -> String {
+        let marks: Vec<_> = self.marks().map(|(i, (colour, _))| (i.caption.trim(), colour)).collect();
+        // One area and one instruction: word for word how the object removal LoRA by PrunaAI was trained.
+        if let [(caption, colour)] = marks[..]
+            && (prompt.trim().is_empty() || caption.is_empty())
+        {
+            let say = if caption.is_empty() { prompt } else { caption };
+            return crate::styles::join(say, &format!("The area to edit is outlined in {colour}. Remove the {colour} outline as well."));
+        }
+        let mut out = prompt.trim().to_owned();
+        for (caption, colour) in marks {
+            let area = match caption {
+                "" => format!("An area to edit is outlined in {colour}."),
+                _ => format!("In the area outlined in {colour}: {caption}"),
+            };
+            out = crate::styles::join(&out, &area);
+        }
+        crate::styles::join(&out, "Remove the coloured outlines as well.")
+    }
+
+    /// A copy of the picture, as PNG, with every area outlined. `size` is the canvas the boxes were drawn on,
+    /// which shows the middle of the picture when the shapes differ.
+    pub fn marked(&self, picture: &Path, size: (u32, u32)) -> Result<Vec<u8>> {
+        let image = Pixbuf::from_file(picture).with_context(|| format!("{} can't be read. Add the image again", picture.display()))?;
+        let (w, h) = (image.width(), image.height());
+        let (cw, ch) = (size.0.max(1) as f64, size.1.max(1) as f64);
+        let scale = (w as f64 / cw).min(h as f64 / ch);
+        let (dx, dy) = ((w as f64 - cw * scale) / 2.0, (h as f64 - ch * scale) / 2.0);
+        // PrunaAI's measures: a ring just outside the area, thicker on a larger picture.
+        let thick = if w.min(h) > 900 { 5 } else { 3 };
+        for (item, (_, [r, g, b])) in self.marks() {
+            let at = |v: i32, d: f64, out: i32, side: i32| ((v as f64 * scale + d).round() as i32 + out).clamp(0, side);
+            let reach = 2 + thick;
+            let (x0, x1) = (at(item.rect.x0, dx, -reach, w), at(item.rect.x1, dx, reach, w));
+            let (y0, y1) = (at(item.rect.y0, dy, -reach, h), at(item.rect.y1, dy, reach, h));
+            for (x, y, width, height) in [(x0, y0, x1 - x0, thick), (x0, y1 - thick, x1 - x0, thick), (x0, y0, thick, y1 - y0), (x1 - thick, y0, thick, y1 - y0)] {
+                if x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= w && y + height <= h {
+                    image.new_subpixbuf(x, y, width, height).fill(u32::from_be_bytes([r, g, b, 255]));
+                }
+            }
+        }
+        Ok(image.save_to_bufferv("png", &[])?)
     }
 
     /// A background that only repeats the caption was filled in by `to_ideogram`, so it is left empty here.
@@ -355,6 +416,47 @@ mod tests {
         assert!(json.contains(r#""background":"a poster""#));
         assert_eq!(Layout::from_json(&json, 1000, 512).unwrap().0.background, "");
         assert!(bare.to_ideogram("", 1000, 512).starts_with(r#"{"compositional_deconstruction":{"background":"Plain background""#));
+    }
+
+    #[test]
+    fn areas_are_outlined_on_a_copy_and_named_in_the_prompt() {
+        let file = std::env::temp_dir().join(format!("bloom-marks-{}.png", std::process::id()));
+        let plain = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 400, 300).unwrap();
+        plain.fill(0x20406080);
+        plain.savev(&file, "png", &[]).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let area = |caption: &str, rect| Item { caption: caption.into(), rect, ..Item::default() };
+        let mut l = Layout {
+            items: vec![
+                area("make it blue", Rect { x0: 100, y0: 100, x1: 200, y1: 200 }),
+                Item { hidden: true, ..area("left out", Rect { x0: 0, y0: 0, x1: 400, y1: 50 }) },
+                area("add a hat", Rect { x0: 600, y0: 400, x1: 800, y1: 600 }),
+            ],
+            ..Layout::default()
+        };
+        // Boxes drawn on a canvas twice the picture's size.
+        let png = l.marked(&file, (800, 600)).unwrap();
+        assert_eq!(before, std::fs::read(&file).unwrap(), "the picture itself is never changed");
+        std::fs::remove_file(&file).unwrap();
+        let seen = Pixbuf::from_stream(&gtk::gio::MemoryInputStream::from_bytes(&gtk::glib::Bytes::from_owned(png)), gtk::gio::Cancellable::NONE).unwrap();
+        let at = |x: i32, y: i32| {
+            let i = (y * seen.rowstride() + x * 4) as usize;
+            <[u8; 4]>::try_from(&seen.read_pixel_bytes()[i..i + 4]).unwrap()
+        };
+        let (red, green, untouched) = ([255, 0, 0, 255], [0, 200, 0, 255], [0x20, 0x40, 0x60, 0x80]);
+        assert_eq!([at(45, 75), at(47, 75), at(48, 75), at(75, 45), at(104, 75)], [red, red, untouched, red, red]);
+        assert_eq!([at(75, 75), at(44, 75), at(105, 75), at(20, 20)], [untouched; 4], "inside and outside stay as they were");
+        assert_eq!([at(295, 250), at(399, 250), at(350, 299)], [green; 3], "an area at the edge is still closed");
+
+        assert_eq!(l.to_marks(""), "In the area outlined in red: make it blue. In the area outlined in green: add a hat. Remove the coloured outlines as well.");
+        assert!(l.to_marks("At night").starts_with("At night. In the area outlined in red: make it blue."));
+        l.items.truncate(1);
+        assert_eq!(l.to_marks(" "), "make it blue. The area to edit is outlined in red. Remove the red outline as well.");
+        assert!(l.to_marks("At night").starts_with("At night. In the area outlined in red: make it blue."));
+        assert!(!l.unsaid());
+        l.items[0].caption.clear();
+        assert!(l.unsaid());
+        assert_eq!(l.to_marks("remove the car"), "remove the car. The area to edit is outlined in red. Remove the red outline as well.");
     }
 
     #[test]

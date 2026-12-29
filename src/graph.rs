@@ -1,5 +1,5 @@
 //! Turns a recipe into the node graph ComfyUI runs.
-//! Wiring follows Comfy's published workflows, the Krea2Edit pack's own, and the upscale LoRA's own.
+//! Wiring follows Comfy's published workflows, the Krea2Edit pack's own, and those of the upscale and extend LoRAs.
 use crate::recipe::{EditNodes, Mode, Model, PLACEMENTS, Recipe, Task, fit};
 use serde_json::{Map, Value, json};
 
@@ -10,7 +10,7 @@ pub struct Files {
     pub text_encoder: String,
     pub vae: String,
     pub speed_lora: Option<String>,
-    /// The LoRA the task itself needs: a Krea 2 edit adapter, or the upscaler.
+    /// The LoRA the task itself needs: an edit adapter, or the upscaler.
     pub edit_lora: Option<String>,
     pub magic_lora: Option<String>,
 }
@@ -33,6 +33,7 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
         Model::Moss => "moss_image",
         Model::Ideogram => "ideogram4",
         Model::Flux2 | Model::Klein => "flux2",
+        Model::Qwen => "qwen_image",
     };
     let clip = add("clip", "CLIPLoader", json!({ "clip_name": f.text_encoder, "type": clip_type, "device": "default" }));
     let vae = add("vae", "VAELoader", json!({ "vae_name": f.vae }));
@@ -53,7 +54,8 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
     }
 
     if !matches!(r.mode.model(), Model::Krea | Model::Moss) {
-        let image = custom(r, f, images, &mut add, Loaded { plain, model, clip, vae });
+        let on = Loaded { plain, model, clip, vae };
+        let image = if r.mode.model() == Model::Qwen { qwen(r, images, &mut add, on) } else { custom(r, f, images, &mut add, on) };
         add(RESULT, "PreviewImage", json!({ "images": image }));
         return Value::Object(g);
     }
@@ -265,6 +267,65 @@ fn custom(r: &Recipe, f: &Files, images: &[String], add: &mut impl FnMut(&str, &
     }))
 }
 
+/// Qwen Image 2.1: one node reads the wording and every picture together, and pictures keep their transparency.
+fn qwen(r: &Recipe, images: &[String], add: &mut impl FnMut(&str, &str, Value) -> Value, on: Loaded) -> Value {
+    let Loaded { model, clip, vae, .. } = on;
+    let create = r.mode.task() == Task::Create;
+    let negative = if r.cfg > 1.0 { r.model_negative() } else { String::new() };
+    let mut ask = json!({ "clip": clip, "prompt": r.model_prompt(), "negative_prompt": negative, "resolution": 0 });
+    let mut start = None;
+    for (n, (src, name)) in r.sources.iter().zip(images).take(r.mode.pictures()).enumerate() {
+        let from = format!("source{n}");
+        let mut image = add(&from, "LoadImage", json!({ "image": name }));
+        let inset = r.inset().filter(|_| n == 0);
+        let (w, h) = match inset {
+            Some(size) => size,
+            // The picture being worked on goes in at the output's size, or the result would shift.
+            None if n == 0 && (!r.mode.edits() || r.edit.match_source) => (r.width, r.height),
+            None => fit(src, 1.0, 32, 256),
+        };
+        if inset.is_none() && r.mode.task() != Task::Upscale {
+            // `LoadImage` hands the transparency over apart from the picture.
+            image = add(&format!("whole{n}"), "JoinImageWithAlpha", json!({ "image": image, "alpha": [from, 1] }));
+        }
+        image = add(&format!("fit{n}"), "ImageScale", json!({ "image": image, "upscale_method": "lanczos", "width": w, "height": h, "crop": "center" }));
+        if inset.is_some() {
+            let (left, top) = ((r.width - w) / 2, (r.height - h) / 2);
+            // Without feathering this pads in the flat grey, with the hard edge, that the LoRA looks for.
+            image = add("canvas", "ImagePadForOutpaint", json!({
+                "image": image, "left": left, "top": top, "right": r.width - w - left, "bottom": r.height - h - top, "feathering": 0,
+            }));
+        }
+        if create {
+            start = Some(add("latent", "VAEEncode", json!({ "pixels": image, "vae": vae })));
+        } else {
+            ask["vae"] = vae.clone();
+            ask[format!("images.image_{}", n + 1)] = image;
+        }
+    }
+    let positive = add("text", "TextEncodeQwenImage21", ask);
+    let negative = json!(["text", 1]);
+    let denoise = if start.is_some() { r.change } else { 1.0 };
+    let latent = start.unwrap_or_else(|| add("latent", "EmptyLatentImage", json!({ "width": r.width, "height": r.height, "batch_size": 1 })));
+
+    let sampled = if let Some(levels) = r.sigmas() {
+        let sigmas = add("schedule", "ManualSigmas", json!({ "sigmas": levels }));
+        let guider = add("guider", "CFGGuider", json!({ "model": model, "positive": positive, "negative": negative, "cfg": r.cfg }));
+        let noise = add("noise", "RandomNoise", json!({ "noise_seed": r.seed }));
+        let method = add("method", "KSamplerSelect", json!({ "sampler_name": r.sampler }));
+        add(SAMPLER, "SamplerCustomAdvanced", json!({ "noise": noise, "guider": guider, "sampler": method, "sigmas": sigmas, "latent_image": latent }))
+    } else {
+        add(SAMPLER, "KSampler", json!({
+            "model": model, "positive": positive, "negative": negative, "latent_image": latent,
+            "seed": r.seed, "steps": r.steps, "cfg": r.cfg,
+            "sampler_name": r.sampler, "scheduler": r.scheduler, "denoise": denoise,
+        }))
+    };
+    let image = add("decoded", "VAEDecode", json!({ "samples": sampled, "vae": vae }));
+    // Qwen always returns transparency too, and an ordinary picture must not come out faintly see-through.
+    if r.see_through() { image } else { add("opaque", "SplitImageWithAlpha", json!({ "image": image })) }
+}
+
 /// The longest schedule Ideogram's scheduler accepts.
 const MOST_STEPS: f64 = 200.0;
 
@@ -460,6 +521,84 @@ mod tests {
         let g = build(&r, &files(&r), &["up.png".to_owned()]);
         check(&g, &nodes());
         assert!(g.get("snapback").is_none(), "another shape cannot line up with the picture");
+    }
+
+    fn qwen_with(mode: Mode, count: usize, set: impl FnOnce(&mut Recipe)) -> (Recipe, Value) {
+        let mut r = Recipe { prompt: "tulips".into(), sources: vec![source(); count], ..Recipe::new(mode) };
+        set(&mut r);
+        r.follow_source();
+        let g = build(&r, &files(&r), &(0..count).map(|n| format!("up{n}.png")).collect::<Vec<_>>());
+        check(&g, &nodes());
+        (r, g)
+    }
+
+    #[test]
+    fn qwen_runs_every_mode_at_every_length() {
+        for (mode, counts) in [(Mode::Qwen, &[0, 1][..]), (Mode::QwenEdit, &[1, 2, 10]), (Mode::QwenUpscale, &[1])] {
+            for s in speeds(mode) {
+                for &count in counts {
+                    let (r, g) = qwen_with(mode, count, |r| r.set_speed(s));
+                    let start = mode == Mode::Qwen && count == 1;
+                    // Few-step models run at the noise levels they were trained at, except from a start image.
+                    let fixed = s.steps < 25 && !start;
+                    assert_eq!(g[SAMPLER]["class_type"], if fixed { "SamplerCustomAdvanced" } else { "KSampler" }, "{mode:?} {}", s.steps);
+                    if fixed {
+                        assert_eq!(g["schedule"]["inputs"]["sigmas"].as_str().unwrap().split(", ").count(), s.steps as usize + 1);
+                    } else {
+                        assert_eq!(g[SAMPLER]["inputs"]["denoise"], if start { r.change } else { 1.0 });
+                    }
+                    let taken = g["text"]["inputs"].as_object().unwrap().keys().filter(|k| k.starts_with("images.")).count();
+                    assert_eq!(taken, if mode == Mode::Qwen { 0 } else { count });
+                    assert_eq!(g[RESULT]["inputs"]["images"], json!(["opaque", 0]));
+                    if count > 0 {
+                        assert_eq!((&g["fit0"]["inputs"]["width"], &g["fit0"]["inputs"]["height"]), (&json!(r.width), &json!(r.height)));
+                    }
+                }
+            }
+        }
+        let (_, g) = qwen_with(Mode::Qwen, 0, |r| r.steps = 9);
+        assert_eq!(g[SAMPLER]["inputs"]["steps"], 9, "tuned by hand, so the fixed levels no longer fit");
+        let (_, g) = qwen_with(Mode::Qwen, 0, |r| (r.negative, r.cfg) = ("fog".into(), 1.0));
+        assert_eq!(g["text"]["inputs"]["negative_prompt"], "");
+        let (_, g) = qwen_with(Mode::Qwen, 0, |r| (r.negative, r.cfg) = ("fog".into(), 3.0));
+        assert_eq!(g["text"]["inputs"]["negative_prompt"], "fog");
+    }
+
+    #[test]
+    fn qwen_keeps_transparency_only_when_asked() {
+        let said = |g: &Value| g["text"]["inputs"]["prompt"].as_str().unwrap().to_owned();
+        let (_, g) = qwen_with(Mode::Qwen, 0, |r| r.transparent = true);
+        assert_eq!(g[RESULT]["inputs"]["images"], json!(["decoded", 0]));
+        assert_eq!(said(&g), "This is an RGBA image with transparency. tulips. The image has alpha channel and the background is transparent.");
+        let (_, g) = qwen_with(Mode::QwenEdit, 1, |r| (r.transparent, r.prompt) = (true, String::new()));
+        assert_eq!((said(&g).as_str(), &g[RESULT]["inputs"]["images"]), ("Remove the background, and output a PNG image", &json!(["decoded", 0])));
+        assert_eq!(g["whole0"]["inputs"]["alpha"], json!(["source0", 1]));
+    }
+
+    #[test]
+    fn qwen_extends_around_the_picture_with_the_lora_for_its_steps() {
+        use crate::recipe::{EXTEND_FULL, EXTEND_SIX, EXTEND_TURBO, HOLD_STILL_LORA, RESTORE_LORA};
+        for (s, lora) in speeds(Mode::QwenEdit).iter().zip([EXTEND_SIX, EXTEND_TURBO, EXTEND_FULL]) {
+            let (r, g) = qwen_with(Mode::QwenEdit, 2, |r| {
+                r.set_speed(s);
+                // Hold still and Transparent give way to Extend.
+                (r.edit.extend, r.edit.match_source, r.edit.hold_still, r.transparent) = (true, false, true, true);
+                (r.width, r.height) = (1376, 768);
+            });
+            let used = &g[format!("lora{}", usize::from(r.speed_lora.is_some()))]["inputs"];
+            assert_eq!((&used["lora_name"], &used["strength_model"]), (&json!(lora), &json!(1.0)));
+            assert_eq!(g["canvas"]["inputs"], json!({ "image": ["fit0", 0], "left": 176, "top": 0, "right": 176, "bottom": 0, "feathering": 0 }));
+            assert_eq!((&g["text"]["inputs"]["images.image_1"], &g["text"]["inputs"]["images.image_2"]), (&json!(["canvas", 0]), &json!(["fit1", 0])));
+            assert!(g["text"]["inputs"]["prompt"].as_str().unwrap().ends_with("keeping the existing picture unchanged. Scene: tulips"));
+            assert_eq!(g[RESULT]["inputs"]["images"], json!(["opaque", 0]));
+        }
+        let lora = |g: &Value| g["lora0"]["inputs"]["lora_name"].clone();
+        assert_eq!(lora(&qwen_with(Mode::QwenEdit, 1, |r| r.edit.hold_still = true).1), HOLD_STILL_LORA);
+        assert_eq!(lora(&qwen_with(Mode::QwenEdit, 1, |_| {}).1), Value::Null, "no helper LoRA unless asked");
+        let (r, g) = qwen_with(Mode::QwenUpscale, 1, |r| (r.upscale.strength, r.upscale.old_print) = (0.75, true));
+        assert_eq!((lora(&g), &g["lora0"]["inputs"]["strength_model"]), (json!(RESTORE_LORA), &json!(0.75)));
+        assert!(g["text"]["inputs"]["prompt"].as_str().unwrap().starts_with("Restore the old photo"));
+        assert!(r.width % 32 == 0 && r.height % 32 == 0 && r.width * r.height > 1_900_000, "{}×{}", r.width, r.height);
     }
 
     #[test]

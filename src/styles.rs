@@ -1,6 +1,7 @@
-//! Looks for Krea 2, MOSS, Flux 2 and Klein, which paint a short prompt soft and plain. Their guides ask for
+//! Looks for Krea 2, MOSS, Flux 2, Klein and Qwen, which paint a short prompt soft and plain. Their guides ask for
 //! camera, light and materials in plain words and call quality tags redundant, so that is what these add.
 //! Each PNG stores the name only: to change a look, add a new one, so old images still rerun the same.
+use crate::recipe::Model;
 
 pub static STYLES: [(&str, &str); 16] = [
     ("Natural photo", "A sharp, natural photograph taken on a full-frame camera with a 35mm lens at f/5.6. Soft daylight, true colour, crisp focus across the scene, and every surface showing its real texture."),
@@ -33,8 +34,15 @@ pub struct Conversion {
     pub to_real: bool,
 }
 
-/// The second way to get to a photo with Klein, after the wording alone.
-pub const REAL_LORA: &str = "Flux2 Klein动漫转写实真人 AnythingtoRealCharacters.safetensors";
+/// The second way to get to a photo, after the wording alone: the Anything to Real LoRA made for a model,
+/// and the strength its author suggests.
+pub fn real_lora(model: Model) -> Option<(&'static str, f64)> {
+    match model {
+        Model::Klein => Some(("Flux2 Klein动漫转写实真人 AnythingtoRealCharacters.safetensors", 1.0)),
+        Model::Qwen => Some(("Qwen2.1_Anything2RealCharacters.safetensors", 0.7)),
+        _ => None,
+    }
+}
 
 pub static CONVERSIONS: [Conversion; 9] = [
     Conversion {

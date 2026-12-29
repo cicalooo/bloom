@@ -77,6 +77,7 @@ fn layer(m: Model) -> (&'static str, u32) {
         Model::Ideogram => ("ref_latent_proj.weight", 0),
         Model::Flux2 => ("single_blocks.0.linear1.weight", 6144),
         Model::Klein => ("single_blocks.0.linear1.weight", 4096),
+        Model::Qwen => ("transformer_blocks.0.img_mlp.gate_up.weight", 4096),
     }
 }
 
@@ -271,7 +272,7 @@ fn models_and_modes(app: &Rc<App>, home: &Path) {
     assert!(app.mode() == Mode::Moss && !b.task_row.is_visible());
 
     // Every mode can run with its files here, and blocks only on what it lacks.
-    for name in [crate::recipe::MAGIC_LORA, crate::recipe::UPSCALE_LORA, "krea2_identity_edit_v1_2.safetensors"] {
+    for name in [crate::recipe::MAGIC_LORA, crate::recipe::UPSCALE_LORA, crate::recipe::RESTORE_LORA, "krea2_identity_edit_v1_2.safetensors"] {
         safetensors(&home.join("install/models/loras").join(name), "x.lora_A");
     }
     app.rescan(false);
@@ -315,7 +316,7 @@ fn models_and_modes(app: &Rc<App>, home: &Path) {
     let four = app.draft().width;
     b.upscale_to.set_selected(1);
     assert!(app.draft().width > four && app.draft().upscale.megapixels == 8.0);
-    assert!(b.upscale_note.label().starts_with("800 × 600 becomes ") && !b.words.is_visible() && !b.second.root.is_visible());
+    assert!(b.upscale_note.label().starts_with("800 × 600 becomes ") && !b.words.is_visible() && !b.pictures[1].root.is_visible());
     act("win.edit");
     wait_for("Ideogram's Edit", || app.mode() == Mode::IdeogramEdit);
     assert!(app.draft().snaps_back() && app.draft().writes_caption() && b.magic.is_visible());
@@ -323,6 +324,7 @@ fn models_and_modes(app: &Rc<App>, home: &Path) {
     assert!(!app.draft().snaps_back() && !b.snapback.is_sensitive());
     b.match_source.set_active(true);
 
+    let real = styles::real_lora(Model::Klein).unwrap().0;
     // Convert writes into the prompt, one Ctrl+Z takes it back, and the wording always goes first.
     app.open_mode(Mode::KleinEdit);
     app.set_draft(|r| *r = Recipe::new(Mode::KleinEdit));
@@ -338,17 +340,17 @@ fn models_and_modes(app: &Rc<App>, home: &Path) {
     words.redo();
     assert!(b.real_row.is_visible() && b.real[0].is_active() && app.draft().loras.is_empty() && app.next() == Next::Generate);
     b.real[1].emit_clicked();
-    assert!(matches!(app.next(), Next::Download(f) if f.len() == 1 && f[0].name() == REAL_LORA), "offered once it is chosen");
+    assert!(matches!(app.next(), Next::Download(f) if f.len() == 1 && f[0].name() == real), "offered once it is chosen");
     b.real[0].emit_clicked();
     assert!(app.draft().loras.is_empty() && app.next() == Next::Generate);
-    tensors(&home.join("install/models/loras/klein").join(REAL_LORA), ("diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight", 4096));
+    tensors(&home.join("install/models/loras/klein").join(real), ("diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight", 4096));
     app.rescan(false);
-    wait_for("the LoRA", || app.lib.borrow().find(Folder::Loras, REAL_LORA).is_some());
+    wait_for("the LoRA", || app.lib.borrow().find(Folder::Loras, real).is_some());
     b.convert.set_selected(2);
     assert!(b.real[0].is_active() && app.draft().loras.is_empty(), "having the LoRA does not turn it on");
     b.real[1].emit_clicked();
     let used = app.draft().loras;
-    assert_eq!((used.len(), used[0].name.as_str(), used[0].strength, app.next()), (1, format!("klein/{REAL_LORA}").as_str(), 1.0, Next::Generate));
+    assert_eq!((used.len(), used[0].name.as_str(), used[0].strength, app.next()), (1, format!("klein/{real}").as_str(), 1.0, Next::Generate));
     b.convert.set_selected(4);
     assert!(app.draft().loras.is_empty() && !b.real_row.is_visible());
     words.set_text("");
@@ -379,10 +381,120 @@ fn models_and_modes(app: &Rc<App>, home: &Path) {
     drop(vec![small], Use::Auto);
     sources(1);
 
+    qwen(app, home);
+
     app.running.set(Some(9));
     app.on_event(Event::Writing { id: 9, on: true });
     assert_eq!(b.status.label(), "Writing the prompt");
     app.running.set(None);
+}
+
+/// What only Qwen has: more pictures, cut-outs, new space around a picture, areas marked on it, and restoring.
+fn qwen(app: &Rc<App>, home: &Path) {
+    let b = &app.bench;
+    let small = home.join("small.png");
+    let drop = |files: Vec<PathBuf>, how| app.take(Some(Dropped::Files(files)), how);
+    let sources = |n: usize| wait_for("the images", || app.draft().sources.len() == n);
+    let slots = || b.pictures.iter().filter(|s| s.root.is_visible()).count();
+    press(app, gdk::Key::_6, gdk::ModifierType::CONTROL_MASK);
+    assert_eq!(app.mode().model(), Model::Qwen);
+
+    app.open_mode(Mode::QwenEdit);
+    app.set_draft(|r| *r = Recipe::new(Mode::QwenEdit));
+    assert!(slots() == 2 && !b.boxes_part.is_visible() && b.hold_still.is_visible());
+    drop(vec![small.clone(); 4], Use::Auto);
+    sources(4);
+    assert_eq!(slots(), 5, "the next empty slot appears");
+    drop(vec![small.clone(); 9], Use::Auto);
+    sources(10);
+    settle(200);
+    assert_eq!((slots(), app.draft().sources.len()), (10, 10));
+    app.open_mode(Mode::KleinEdit);
+    app.set_draft(|r| *r = Recipe::new(Mode::KleinEdit));
+    app.open_mode(Mode::QwenEdit);
+    app.open_model(Model::Klein);
+    assert_eq!((app.mode(), app.draft().sources.len(), slots()), (Mode::KleinEdit, 2, 2), "Klein takes two");
+
+    app.open_mode(Mode::QwenEdit);
+    assert!(matches!(app.next(), Next::Blocked(_)));
+    b.transparent.set_active(true);
+    assert_eq!(app.next(), Next::Generate, "cutting out needs no prompt");
+
+    // Extend takes over from Same size, asks for its LoRA, then for room.
+    b.extend.set_active(true);
+    let r = app.draft();
+    assert!(r.extends() && b.extend.is_active() && !b.match_source.is_active() && !b.transparent.is_sensitive() && !b.boxes_part.is_visible());
+    let lora = crate::recipe::EXTEND_TURBO;
+    assert!(matches!(app.next(), Next::Download(f) if f.len() == 1 && f[0].name() == lora));
+    safetensors(&home.join("install/models/loras").join(lora), "x.lora_A");
+    app.rescan(false);
+    wait_for("the LoRA", || app.lib.borrow().find(Folder::Loras, lora).is_some());
+    app.set_draft(|_| {});
+    assert!(matches!(app.next(), Next::Blocked(why) if why.contains("make room")), "{:?}", app.next());
+    b.area.set_selected(1);
+    b.shape.set_selected(9);
+    let r = app.draft();
+    assert_eq!((r.width, r.height, r.inset(), app.next()), (1344, 768, Some((800, 600)), Next::Generate));
+    assert!(b.extend_note.is_visible() && b.extend_note.label().contains("800 × 600, 47%"), "{}", b.extend_note.label());
+    b.match_source.set_active(true);
+    let r = app.draft();
+    assert_eq!((r.edit.extend, b.extend.is_active(), r.width, r.height), (false, false, 800, 576));
+
+    // Areas are drawn on the picture, each with its own words, and leave with it.
+    b.draw_boxes.set_active(true);
+    assert!(app.canvas.marks() && app.booth.visible_child_name().as_deref() == Some("boxes") && !app.canvas.fade.is_mapped());
+    let area = |caption: &str, x0| Item { caption: caption.into(), rect: Rect { x0, y0: 64, x1: x0 + 128, y1: 256 }, ..Item::default() };
+    app.canvas.change(canvas::Change::List, |l| l.items = vec![area("a red hat", 64), area("", 320)]);
+    assert!(matches!(app.next(), Next::Blocked(why) if why.contains("each area")), "{:?}", app.next());
+    app.canvas.write(1, |i| i.caption = "no glasses".into());
+    app.canvas.select(Some(1));
+    app.canvas.key(gdk::Key::_3, gdk::ModifierType::empty());
+    let r = app.draft();
+    assert_eq!((app.next(), r.layout.items[1].label), (Next::Generate, Label::Object), "areas have no type");
+    assert!(r.model_prompt().contains("outlined in red: a red hat. In the area outlined in blue: no glasses."), "{}", r.model_prompt());
+    settle(100);
+    assert!(b.boxes.row_at_index(1).is_some());
+    every(b.boxes.upcast_ref(), &mut |w| assert!(!(w.is::<gtk::DropDown>() && w.is_mapped()), "areas have no type to pick"));
+    drop(vec![home.join("raw.png")], Use::Source(0));
+    wait_for("the other picture", || app.draft().sources[0].width == 512);
+    assert!(app.draft().layout.items.is_empty() && app.draft().sources.len() == 10);
+    b.draw_boxes.set_active(false);
+
+    // The second way to a photo is Qwen's own LoRA, at its author's strength.
+    b.convert.set_selected(1);
+    assert!(b.real_row.is_visible() && app.draft().loras.is_empty());
+    b.real[1].emit_clicked();
+    assert_eq!((app.draft().loras[0].name.as_str(), app.draft().loras[0].strength), styles::real_lora(Model::Qwen).unwrap());
+    b.real[0].emit_clicked();
+
+    WidgetExt::activate_action(&app.window, "win.upscale", None).unwrap();
+    wait_for("Qwen's own Upscale", || app.mode() == Mode::QwenUpscale && app.draft().sources.len() == 1);
+    let r = app.draft();
+    assert!(b.old_print.is_visible() && !b.upscale_to.is_mapped() && r.width.is_multiple_of(32) && r.width * r.height > 1_900_000);
+    b.old_print.set_active(true);
+    assert!(app.draft().model_prompt().starts_with("Restore the old photo") && app.next() == Next::Generate);
+
+    // A see-through image shows a checkerboard, on both sides of the compare line.
+    let clear = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 400, 400).unwrap();
+    clear.fill(0);
+    clear.savev(home.join("clear.png"), "png", &[]).unwrap();
+    let clear = gdk::Texture::from_filename(home.join("clear.png")).unwrap();
+    app.display(Some(clear.clone()), Some(clear));
+    app.viewer.compare(true);
+    settle(200);
+    let (w, h) = (app.viewer.width(), app.viewer.height());
+    let shot = gtk::Snapshot::new();
+    gtk::WidgetPaintable::new(Some(&app.viewer)).snapshot(&shot, w as f64, h as f64);
+    let mut surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).unwrap();
+    shot.to_node().unwrap().draw(&gtk::cairo::Context::new(&surface).unwrap());
+    let stride = surface.stride() as usize;
+    let pixels = surface.data().unwrap();
+    for quarter in [w / 2 - 60, w / 2 + 40] {
+        let greys: std::collections::BTreeSet<u8> = (0..32).map(|n| pixels[(h / 2) as usize * stride + (quarter + n) as usize * 4]).collect();
+        assert!(greys.contains(&51) && greys.contains(&71), "{greys:?}");
+    }
+    std::mem::drop(pixels);
+    app.display(None, None);
 }
 
 #[test]

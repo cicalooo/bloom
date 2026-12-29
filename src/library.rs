@@ -1,6 +1,6 @@
 //! What is on disk, and which model family each file belongs to.
 use crate::graph::Files;
-use crate::recipe::{MAGIC_LORA, Mode, Model, Recipe, Task};
+use crate::recipe::{EXTEND_FULL, EXTEND_SIX, EXTEND_TURBO, HOLD_STILL_LORA, MAGIC_LORA, Mode, Model, RESTORE_LORA, Recipe};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
 use std::io::Read;
@@ -117,8 +117,9 @@ impl Library {
     /// The default first, then everything else in that folder except what only other models can use.
     pub fn choices(&self, folder: Folder, model: Model) -> Vec<String> {
         let own = self.default_file(folder, model);
-        // Every model but Krea 2 reads the same kind of VAE, so those can stand in for each other.
-        let foreign = |m: &Model| folder == Folder::TextEncoders || (*m == Model::Krea) != (model == Model::Krea);
+        // Krea 2 and Qwen each read their own kind of VAE. The others share one, so theirs can stand in for each other.
+        let kind = |m: Model| Some(m).filter(|m| matches!(m, Model::Krea | Model::Qwen));
+        let foreign = |m: &Model| folder == Folder::TextEncoders || kind(*m) != kind(model);
         let not: Vec<String> = Model::ALL.into_iter().filter(|m| *m != model && foreign(m)).map(|m| self.default_file(folder, m)).collect();
         let rest = self.entries.iter().filter(|e| e.folder == folder && e.name != own && !not.contains(&e.name)).map(|e| e.name.clone());
         std::iter::once(own.clone()).chain(rest).collect()
@@ -150,17 +151,16 @@ impl Library {
             get(Folder::Loras, &l.name);
         }
         let magic_lora = r.writes_caption().then(|| get(Folder::Loras, MAGIC_LORA));
-        let edit_lora = match r.mode.task() {
-            Task::Create => None,
-            Task::Upscale => r.task_lora().map(|n| get(Folder::Loras, n)),
+        let edit_lora = match r.mode {
             // Krea 2's edit adapters come in several ranks, and any of them will do.
-            Task::Edit => r.task_lora().map(|stem| {
+            Mode::Edit => r.task_lora().map(|stem| {
                 let found = self.entries.iter().find(|e| e.folder == Folder::Loras && r.edit.lora.matches(e.file_name()));
                 if found.is_none() {
                     missing.push(format!("{stem}.safetensors"));
                 }
                 found.map(|e| e.name.clone()).unwrap_or_default()
             }),
+            _ => r.task_lora().map(|n| get(Folder::Loras, n)),
         };
         if missing.is_empty() {
             Ok(Files { model, text_encoder, vae, speed_lora, edit_lora, magic_lora })
@@ -222,7 +222,7 @@ pub fn header(path: &Path) -> Result<Map<String, Value>> {
 }
 
 fn is_lora(header: &Map<String, Value>) -> bool {
-    header.keys().any(|k| [".lora_", "lora_down", "lora_A", ".lokr_"].iter().any(|s| k.contains(s)))
+    header.keys().any(|k| [".lora_", "lora_down", "lora_A", ".lora.down", ".lokr_"].iter().any(|s| k.contains(s)))
 }
 
 /// Same tells ComfyUI's own model detection uses, plus the layer names and widths LoRAs carry.
@@ -235,10 +235,14 @@ fn family(header: &Map<String, Value>) -> Option<Model> {
     } else if has("ref_latent_proj") || (is_lora(header) && width(header, &[".attention.qkv.", ".attention.to_q."]) == Some(4608)) {
         // Ideogram 4.0 has the same layers without the reference input, and can't edit.
         Some(Model::Ideogram)
+    } else if has(".img_mlp.gate_") {
+        Some(Model::Qwen)
     } else {
-        // Flux 1 and Klein 4B share these names too, and are 3072 wide.
+        // Flux 1, Klein 4B and the first Qwen Image share these names too, and are 3072 wide.
         match width(header, &[".linear1.", ".img_attn.qkv.", ".attn.to_q."]) {
             Some(6144) => Some(Model::Flux2),
+            // As wide as Klein, which has 8 blocks and 24 single ones where Qwen has 32 of one kind.
+            Some(4096) if has("transformer_blocks.31.") => Some(Model::Qwen),
             Some(4096) => Some(Model::Klein),
             _ => None,
         }
@@ -252,12 +256,15 @@ fn width(header: &Map<String, Value>, layers: &[&str]) -> Option<u64> {
         if let Some(layer) = k.strip_suffix("lokr_w2") {
             return Some(reads(t)? * reads(header.get(&format!("{layer}lokr_w1"))?)?);
         }
-        let output_half = k.contains("lora_B") || k.contains("lora_up");
+        let output_half = ["lora_B", "lora_up", "lora.up"].iter().any(|s| k.contains(s));
         (k.ends_with("weight") && !output_half).then(|| reads(t)).flatten()
     })
 }
 
 fn role(name: &str) -> LoraRole {
+    if [EXTEND_TURBO, EXTEND_SIX, EXTEND_FULL, HOLD_STILL_LORA, RESTORE_LORA].iter().any(|own| name.ends_with(own)) {
+        return LoraRole::Edit;
+    }
     let n = name.to_lowercase();
     // "4step", "8-steps": a bare "step" would also catch style names such as "footsteps".
     let counted = n.match_indices("step").any(|(i, _)| n[..i].trim_end_matches(['-', '_', ' ']).ends_with(|c: char| c.is_ascii_digit()));
@@ -332,6 +339,15 @@ mod tests {
         assert_eq!(of(&[("layers.0.attention.qkv.weight", [13824, 4608])]), None, "Ideogram 4.0");
         assert_eq!(of(&[("diffusion_model.layers.18.attention.qkv.lora_A.weight", [32, 4608])]), Some(Model::Ideogram));
         assert_eq!(of(&[("transformer.layers.0.attention.to_q.lora_A.weight", [32, 4608])]), Some(Model::Ideogram));
+
+        // Qwen Image 2.1 is as wide as Klein.
+        assert_eq!(of(&[("transformer_blocks.0.attn.to_q.weight", [4096, 4096]), ("transformer_blocks.0.img_mlp.gate_up.weight", [24576, 4096])]), Some(Model::Qwen));
+        assert_eq!(of(&[("diffusion_model.transformer_blocks.0.attn.to_q.lora_A.weight", [32, 4096]), ("diffusion_model.transformer_blocks.0.img_mlp.gate_layer.lora_A.weight", [32, 4096])]), Some(Model::Qwen));
+        let attention_only = [("transformer_blocks.31.attn.to_q.lora.up.weight", [4096, 64]), ("transformer_blocks.31.attn.to_q.lora.down.weight", [64, 4096])];
+        assert_eq!(of(&attention_only), Some(Model::Qwen));
+        assert!(is_lora(&keys(&[attention_only[1].0])));
+        assert_eq!(of(&[("transformer.single_transformer_blocks.23.attn.to_q.lora_A.weight", [32, 4096]), ("transformer.transformer_blocks.7.attn.to_q.lora_A.weight", [32, 4096])]), Some(Model::Klein));
+        assert_eq!(of(&[("transformer_blocks.31.attn.to_q.lora_A.weight", [16, 3072]), ("transformer_blocks.31.img_mlp.net.2.lora_A.weight", [16, 12288])]), None, "the first Qwen Image");
     }
 
     #[test]
@@ -342,7 +358,13 @@ mod tests {
         assert_eq!(role("Flux2TurboComfyv2.safetensors"), LoraRole::Speed);
         assert_eq!(role("ideogram46_3steps_edmd_ladd_rank_64_lora_comfyui.safetensors"), LoraRole::Speed);
         assert_eq!((role(MAGIC_LORA), role(crate::recipe::UPSCALE_LORA)), (LoraRole::Edit, LoraRole::Edit));
-        assert_eq!(role(crate::styles::REAL_LORA), LoraRole::Style);
+        for own in [EXTEND_TURBO, EXTEND_SIX, EXTEND_FULL, HOLD_STILL_LORA, RESTORE_LORA] {
+            assert_eq!(role(&format!("Qwen/{own}")), LoraRole::Edit);
+        }
+        assert_eq!(role("p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors"), LoraRole::Speed);
+        for model in [Model::Klein, Model::Qwen] {
+            assert_eq!(role(crate::styles::real_lora(model).unwrap().0), LoraRole::Style);
+        }
         assert_eq!(role("krea2_darkbrush.safetensors"), LoraRole::Style);
         assert_eq!(role("footsteps_in_snow.safetensors"), LoraRole::Style);
     }
@@ -370,6 +392,7 @@ mod tests {
         assert_eq!(lib.choices(Folder::Vae, Model::Moss), ["flux2-vae_small.safetensors", "mine.safetensors"]);
         assert_eq!(lib.choices(Folder::Vae, Model::Flux2), ["flux2-vae.safetensors", "flux2-vae_small.safetensors", "mine.safetensors"]);
         assert_eq!(lib.choices(Folder::Vae, Model::Krea), ["qwen_image_vae.safetensors", "mine.safetensors"]);
+        assert_eq!(lib.choices(Folder::Vae, Model::Qwen), [Model::Qwen.vae(), "mine.safetensors"]);
         assert_eq!(lib.default_file(Folder::TextEncoders, Model::Moss), "qwen3.5_9b_fp8.safetensors");
         assert_eq!(lib.choices(Folder::TextEncoders, Model::Klein), ["qwen_3_8b_fp8mixed.safetensors"]);
         let r = Recipe { vae: Some("gone.safetensors".into()), ..Recipe::new(Mode::Moss) };

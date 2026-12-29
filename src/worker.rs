@@ -223,23 +223,26 @@ mod tests {
     /// Every mode at every length, plain and with all it can take. No file named here exists, so
     /// ComfyUI checks the wiring and then has to turn each job down.
     fn every_graph() -> Vec<serde_json::Value> {
-        use crate::recipe::{LoraUse, Mode, Recipe, Source, speeds};
+        use crate::recipe::{LoraUse, Mode, Recipe, Source, Task, speeds};
+        // What a mode does not have leaves its graph as it was.
+        let ways: [fn(&mut Recipe); 5] = [
+            |_| {},
+            |r| r.layout.items.push(Default::default()),
+            |r| r.transparent = true,
+            |r| r.edit.hold_still = true,
+            |r| (r.edit.extend, r.edit.match_source, r.width, r.height) = (true, false, 1376, 768),
+        ];
         let absent = || "absent.safetensors".to_owned();
         let mut graphs = vec![];
         for mode in Mode::ALL {
-            for (speed, count, boxes) in speeds(mode).iter().flat_map(|s| [(s, 0, false), (s, 1, false), (s, 2, false), (s, 0, true)]) {
-                let most = if mode.edits() { 2 } else { 1 };
-                if count > most || (count == 0) == (mode.task() != crate::recipe::Task::Create) || boxes && !mode.has_boxes() {
-                    continue;
-                }
+            let counts = [0, 1, 2, 10].into_iter().filter(|n| *n <= mode.pictures() && (*n > 0 || mode.task() == Task::Create));
+            for ((speed, count), way) in counts.flat_map(|n| speeds(mode).iter().map(move |s| (s, n))).flat_map(|k| ways.map(|w| (k, w))) {
                 let mut r = Recipe { prompt: "a boat".into(), change: 0.6, ..Recipe::new(mode) };
                 r.set_speed(speed);
                 r.loras.push(LoraUse { name: absent(), strength: 1.0, on: true });
                 r.sources = vec![Source { path: "absent.png".into(), width: 640, height: 480 }; count];
+                way(&mut r);
                 r.follow_source();
-                if boxes {
-                    r.layout.items.push(Default::default());
-                }
                 let files = crate::graph::Files {
                     model: absent(),
                     text_encoder: absent(),
@@ -248,7 +251,10 @@ mod tests {
                     edit_lora: r.task_lora().map(|_| absent()),
                     magic_lora: r.writes_caption().then(absent),
                 };
-                graphs.push(crate::graph::build(&r, &files, &vec!["absent.png".to_owned(); count]));
+                let graph = crate::graph::build(&r, &files, &vec!["absent.png".to_owned(); count]);
+                if !graphs.contains(&graph) {
+                    graphs.push(graph);
+                }
             }
         }
         graphs

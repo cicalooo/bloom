@@ -13,7 +13,7 @@ use crate::engine::{Download, Engine, Event, Problem, plain};
 use crate::library::{self, Folder, Library};
 use crate::paths::Settings;
 use crate::recipe::{EditLora, EditNodes, LoraUse, Mode, Model, Recipe, Source, Task, size_for, size_like, speeds};
-use crate::styles::{self, CONVERSIONS, REAL_LORA, STYLES};
+use crate::styles::{self, CONVERSIONS, STYLES};
 use crate::{hf, png_meta, worker};
 use bench::{AREAS, Bench, SAMPLERS, SCHEDULERS, SHAPES, Slot, UPSCALES};
 use canvas::Canvas;
@@ -304,6 +304,7 @@ impl App {
         let b = &self.bench;
         b.prompt.set_buffer(Some(&b.buffers[mode as usize]));
         b.prompt_hint.set_label(match (mode, mode.task()) {
+            (Mode::QwenEdit, _) => "Say what to change, and what should stay. With several images, call them <image1>, <image2>",
             (_, Task::Edit) => "Say what to change, and what should stay",
             (Mode::Krea, _) => "Describe the image. Krea 2 likes detail: subject, setting, light, lens, style",
             (Mode::Moss, _) => "Describe the whole picture. Put words you want written in quotes",
@@ -316,9 +317,28 @@ impl App {
             button.set_active(t == task);
         }
         b.task_row.set_visible(Task::ALL.into_iter().filter(|t| Mode::of(model, *t).is_some()).count() > 1);
-        b.first.ask(if task == Task::Upscale { "Image to upscale" } else { "Image to edit" });
+        let qwen_edit = mode == Mode::QwenEdit;
+        for (n, slot) in (1..).zip(&b.pictures) {
+            let called = format!("<image{n}>");
+            slot.ask(&match n {
+                1 if task == Task::Upscale => "Image to upscale".to_owned(),
+                1 => "Image to edit".into(),
+                2 if !qwen_edit => "Second reference".into(),
+                _ => format!("Image {n}"),
+            }, qwen_edit.then_some(&called));
+        }
         b.edit_part.set_visible(task != Task::Create);
-        b.second.root.set_visible(task == Task::Edit);
+        b.hold_still.set_visible(qwen_edit);
+        b.extend.set_visible(qwen_edit);
+        b.transparent.set_visible(matches!(mode, Mode::Qwen | Mode::QwenEdit));
+        b.transparent.set_tooltip_text(Some(if qwen_edit {
+            "Cuts out the subject, or keeps a background that is already see-through. It needs no prompt"
+        } else {
+            "Draws the subject alone on a see-through background, saved in the PNG"
+        }));
+        b.old_print.set_visible(mode == Mode::QwenUpscale);
+        // Restoring with Qwen only works at one size.
+        b.upscale_to.parent().unwrap().set_visible(mode == Mode::IdeogramUpscale);
         b.start_part.set_visible(task == Task::Create);
         b.convert_row.set_visible(mode.converts());
         b.match_source.set_visible(task == Task::Edit);
@@ -327,7 +347,13 @@ impl App {
         b.upscale_part.set_visible(task == Task::Upscale);
         b.words.set_visible(task != Task::Upscale);
         b.size_part.set_visible(task != Task::Upscale);
-        b.boxes_part.set_visible(mode.has_boxes());
+        b.boxes_menu.set_visible(!qwen_edit);
+        b.draw_boxes.set_label(if qwen_edit { "Mark areas" } else { "Draw boxes" });
+        b.draw_boxes.set_tooltip_text(Some(if qwen_edit {
+            "Draw a box around each part to change, and say what to do there"
+        } else {
+            "Place objects, people and text where you want them"
+        }));
         b.style_row.set_visible(mode.has_styles());
         // Only Krea 2's edit adapters have these.
         for w in [&b.adapter_part, &b.hold_row] {
@@ -368,6 +394,7 @@ impl App {
         if mode != from.mode && mode.task() == task && empty {
             self.set_draft(|r| {
                 (r.prompt, r.sources) = (from.prompt, from.sources);
+                r.sources.truncate(mode.pictures());
                 if mode.converts() {
                     r.convert = from.convert;
                 }
@@ -396,10 +423,11 @@ impl App {
 
     /// Adds the Anything to Real LoRA to the open draft, or takes it out again.
     fn use_real_lora(self: &Rc<Self>, on: bool) {
-        let name = self.lib.borrow().find(Folder::Loras, REAL_LORA).map_or_else(|| REAL_LORA.to_owned(), |e| e.name.clone());
+        let Some((file, strength)) = styles::real_lora(self.mode.get().model()) else { return };
+        let name = self.lib.borrow().find(Folder::Loras, file).map_or_else(|| file.to_owned(), |e| e.name.clone());
         self.set_draft(|r| match on {
             true if r.loras.iter().any(is_real) => {}
-            true => r.loras.push(LoraUse { name, strength: 1.0, on: true }),
+            true => r.loras.push(LoraUse { name, strength, on: true }),
             false => r.loras.retain(|l| !is_real(l)),
         });
     }
@@ -427,8 +455,12 @@ impl App {
             b.start.show(source(0));
             b.change.set_value(r.change);
         } else {
-            b.first.show(source(0));
-            b.second.show(source(1));
+            // One empty slot always waits after the filled ones, up to what the mode takes.
+            let room = (r.sources.len() + 1).max(2).min(r.mode.pictures());
+            for (n, slot) in b.pictures.iter().enumerate() {
+                slot.show(source(n));
+                slot.root.set_visible(n < room);
+            }
             b.match_source.set_active(r.edit.match_source);
         }
         if r.mode == Mode::Edit {
@@ -439,6 +471,12 @@ impl App {
             b.place.set_selected(r.edit.place as u32);
             b.place_a.set_selected(r.edit.place_a as u32);
         }
+        if r.mode == Mode::QwenEdit {
+            self.canvas.mark_on(source(0));
+        }
+        b.hold_still.set_active(r.edit.hold_still);
+        b.transparent.set_active(r.transparent);
+        b.old_print.set_active(r.upscale.old_print);
         b.magic.set_active(r.magic);
         b.snapback.set_active(r.snapback);
         if b.background.text() != r.layout.background {
@@ -468,19 +506,37 @@ impl App {
         }));
         b.background.set_visible(r.mode == Mode::Ideogram && r.layout.has_boxes());
         b.snapback.set_sensitive(r.edit.match_source);
+        b.extend.set_active(r.edit.extend);
+        b.hold_still.set_sensitive(!r.extends());
+        b.transparent.set_sensitive(!r.extends());
+        b.extend_note.set_visible(r.inset().is_some());
+        if let (Some((w, h)), Some(filled)) = (r.inset(), r.filled()) {
+            b.extend_note.set_label(&format!("The image sits in the middle at {w} × {h}, {:.0}% of the whole", filled * 100.0));
+        }
+        // Areas are marked on the picture itself, so there has to be one, at its own shape.
+        let can_draw = r.mode.has_boxes() && (!r.mode.edits() || r.edit.match_source && !r.sources.is_empty());
+        b.boxes_part.set_visible(can_draw);
+        if !can_draw {
+            b.draw_boxes.set_active(false);
+        }
         let change = CONVERSIONS.iter().position(|c| c.name == r.convert);
         b.convert.set_selected(change.map_or(0, |n| n as u32 + 1));
-        b.real_row.set_visible(r.mode == Mode::KleinEdit && change.is_some_and(|n| CONVERSIONS[n].to_real));
+        b.real_row.set_visible(r.mode.converts() && styles::real_lora(r.mode.model()).is_some() && change.is_some_and(|n| CONVERSIONS[n].to_real));
         b.real[r.loras.iter().any(is_real) as usize].set_active(true);
-        if r.mode == Mode::IdeogramUpscale {
+        if r.mode.task() == Task::Upscale {
+            let ideogram = r.mode == Mode::IdeogramUpscale;
             let mut note = String::new();
             if let Some(s) = r.sources.first() {
                 note = format!("{} × {} becomes {} × {}. ", s.width, s.height, r.width, r.height);
-                if s.width as f64 * s.height as f64 > 1.2 * 1024.0 * 1024.0 {
+                if ideogram && s.width as f64 * s.height as f64 > 1.2 * 1024.0 * 1024.0 {
                     note.push_str("It is redrawn from a 1 MP copy, so fine detail in a picture this large can change. ");
                 }
             }
-            b.upscale_note.set_label(&(note + "If it invents hair or texture, try a strength of 0.7 to 0.8"));
+            b.upscale_note.set_label(&(note + if ideogram {
+                "If it invents hair or texture, try a strength of 0.7 to 0.8"
+            } else {
+                "Try a strength of 0.75 for more texture, or 0.5 for a very blurry picture"
+            }));
         }
         b.style.set_tooltip_text(Some(&styles::text(&r.style).map_or_else(
             || "Adds camera, light and detail to a short prompt".to_owned(),
@@ -522,8 +578,10 @@ impl App {
 
     fn set_size(self: &Rc<Self>, w: u32, h: u32) {
         self.edit(|r| {
-            r.layout.rescale((r.width, r.height), (w, h));
+            let was = (r.width, r.height);
             (r.width, r.height) = (w, h);
+            r.follow_source();
+            r.layout.rescale(was, (r.width, r.height));
         });
         let r = self.draft();
         self.canvas.load(&r.layout, (r.width, r.height));
@@ -898,8 +956,7 @@ impl App {
         } else {
             // Prompts that started from a cleared image can't use it any more.
             for r in self.drafts.borrow_mut().iter_mut() {
-                r.sources.retain(|s| s.path.exists());
-                r.follow_source();
+                change_sources(r, |all| all.retain(|s| s.path.exists()));
             }
         }
         self.open_mode(if all { Mode::Krea } else { self.mode.get() });
@@ -937,7 +994,7 @@ impl App {
             self.toast("Save that image first, then drop the file here");
             return;
         };
-        let mut rest = None;
+        let mut rest = vec![];
         let what = match what {
             Dropped::Files(files) => {
                 let (models, mut images): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| drop::is_model(f));
@@ -952,12 +1009,7 @@ impl App {
                     }
                     return;
                 }
-                // Two images dropped on the first slot fill both.
-                let edits = self.mode.get().edits() && matches!(how, Use::Source(0) | Use::Auto);
-                if images.len() > 1 && (edits || how == Use::Edit(0)) {
-                    rest = Some(Dropped::Files(vec![images.remove(1)]));
-                }
-                images.truncate(1);
+                rest = images.split_off(1);
                 Dropped::Files(images)
             }
             image => image,
@@ -966,7 +1018,7 @@ impl App {
         let how = match (how, mode.task()) {
             (Use::Auto, Task::Create) if mode == Mode::Moss || (mode.has_boxes() && self.bench.draw_boxes.is_active()) => Use::Trace,
             (Use::Auto, Task::Create) => Use::Start,
-            (Use::Auto, Task::Edit) => Use::Source(self.draft().sources.len().min(1)),
+            (Use::Auto, Task::Edit) => Use::Source(self.draft().sources.len().min(mode.pictures() - 1)),
             (Use::Auto, Task::Upscale) => Use::Source(0),
             (how, _) => how,
         };
@@ -975,8 +1027,12 @@ impl App {
             match load.await {
                 Ok(Ok(source)) => {
                     app.place(source, how);
-                    if rest.is_some() {
-                        app.take(rest, Use::Source(1));
+                    // Several images dropped at once fill the slots that follow.
+                    if let Use::Source(n) | Use::Edit(n) = how
+                        && !rest.is_empty()
+                        && n + 1 < app.mode().pictures()
+                    {
+                        app.take(Some(Dropped::Files(rest)), Use::Source(n + 1));
                     }
                 }
                 Ok(Err(e)) => app.toast(&plain(&e)),
@@ -996,7 +1052,7 @@ impl App {
                 self.set_draft(|r| put_source(r, n, source));
             }
             Use::Upscale => {
-                self.open_mode(Mode::IdeogramUpscale);
+                self.open_mode(Mode::of(model, Task::Upscale).unwrap_or(Mode::IdeogramUpscale));
                 self.set_draft(|r| put_source(r, 0, source));
             }
             Use::Trace => {
@@ -1344,6 +1400,15 @@ impl App {
         });
         on!(b.real[0], connect_clicked, |app, _b| app.use_real_lora(false));
         on!(b.real[1], connect_clicked, |app, _b| app.use_real_lora(true));
+        on!(b.hold_still, connect_toggled, |app, c| app.edit(|r| r.edit.hold_still = c.is_active()));
+        on!(b.transparent, connect_toggled, |app, c| app.edit(|r| r.transparent = c.is_active()));
+        on!(b.old_print, connect_toggled, |app, c| app.edit(|r| r.upscale.old_print = c.is_active()));
+        on!(b.extend, connect_toggled, |app, c| if !app.loading.get() {
+            let on = c.is_active();
+            app.edit(|r| r.edit.extend = on);
+            // It needs a shape of its own to extend into, and leaving it goes back to the picture's.
+            app.bench.match_source.set_active(!on);
+        });
         on!(b.magic, connect_toggled, |app, c| app.edit(|r| r.magic = c.is_active()));
         on!(b.snapback, connect_toggled, |app, c| app.edit(|r| r.snapback = c.is_active()));
         on!(b.background, connect_changed, |app, e| app.edit(|r| r.layout.background = e.text().into()));
@@ -1397,9 +1462,14 @@ impl App {
         on!(b.match_source, connect_toggled, |app, c| {
             let on = c.is_active();
             app.edit(|r| {
+                let was = (r.width, r.height);
                 r.edit.match_source = on;
+                r.edit.extend &= !on;
                 r.follow_source();
-            })
+                r.layout.rescale(was, (r.width, r.height));
+            });
+            let r = app.draft();
+            app.canvas.load(&r.layout, (r.width, r.height));
         });
 
         on!(b.seed, connect_changed, |app, e| {
@@ -1415,9 +1485,10 @@ impl App {
             }
         });
 
-        for (slot, how) in [(&b.first, Use::Source(0)), (&b.second, Use::Source(1)), (&b.start, Use::Start)] {
-            self.wire_slot(slot, how);
+        for (n, slot) in b.pictures.iter().enumerate() {
+            self.wire_slot(slot, Use::Source(n));
         }
+        self.wire_slot(&b.start, Use::Start);
 
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
         let search = gtk::SearchEntry::builder().placeholder_text("Find a LoRA").build();
@@ -1449,10 +1520,7 @@ impl App {
         slot.button.add_controller(drop::target(glib::clone!(#[strong(rename_to = app)] self, move |d| app.take(d, how))));
         slot.clear.connect_clicked(glib::clone!(#[strong(rename_to = app)] self, move |_| {
             let n = if let Use::Source(n) = how { n } else { 0 };
-            app.set_draft(|r| {
-                drop_at(&mut r.sources, n);
-                r.follow_source();
-            });
+            app.set_draft(|r| change_sources(r, |all| drop_at(all, n)));
         }));
     }
 
@@ -1725,9 +1793,21 @@ fn drop_at<T>(list: &mut Vec<T>, n: usize) {
 
 /// Puts a picture in a slot. A second one with no first is simply the first.
 fn put_source(r: &mut Recipe, n: usize, source: Source) {
-    r.sources.truncate(2);
-    let n = n.min(r.sources.len());
-    if n < r.sources.len() { r.sources[n] = source } else { r.sources.push(source) }
+    let most = r.mode.pictures();
+    change_sources(r, |all| {
+        all.truncate(most);
+        let n = n.min(all.len());
+        if n < all.len() { all[n] = source } else { all.push(source) }
+    });
+}
+
+/// Changes a draft's pictures and what follows from them. Areas marked on the first one go when it does.
+fn change_sources(r: &mut Recipe, f: impl FnOnce(&mut Vec<Source>)) {
+    let first = r.sources.first().cloned();
+    f(&mut r.sources);
+    if r.mode.edits() && r.sources.first() != first.as_ref() {
+        r.layout.items.clear();
+    }
     r.follow_source();
 }
 
@@ -1736,7 +1816,8 @@ fn count(images: usize) -> String {
 }
 
 fn is_real(l: &LoraUse) -> bool {
-    l.name.rsplit('/').next() == Some(REAL_LORA)
+    let file = l.name.rsplit('/').next();
+    Model::ALL.into_iter().filter_map(styles::real_lora).any(|(name, _)| file == Some(name))
 }
 
 /// Short enough to read out or type back.

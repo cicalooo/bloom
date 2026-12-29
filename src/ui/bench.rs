@@ -24,6 +24,8 @@ pub const UPSCALES: [(&str, f64); 3] = [("4 MP", 4.0), ("8 MP", 8.0), ("16 MP, s
 pub const SAMPLERS: [&str; 6] = ["euler", "er_sde", "euler_ancestral", "dpmpp_2m", "res_multistep", "uni_pc"];
 pub const SCHEDULERS: [&str; 5] = ["simple", "normal", "beta", "sgm_uniform", "karras"];
 
+const SLOT_TIP: &str = "Drop an image here, click to choose one, or press Ctrl+V outside a text box";
+
 /// A small image well: click to choose a file, drop or paste to fill.
 #[derive(Clone)]
 pub struct Slot {
@@ -35,9 +37,11 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// Says what an empty slot is for.
-    pub fn ask(&self, what: &str) {
+    /// Says what an empty slot is for, and what the prompt calls its picture if it has a name there.
+    pub fn ask(&self, what: &str, called: Option<&str>) {
         self.hint.set_label(what);
+        self.button.update_property(&[gtk::accessible::Property::Label(what)]);
+        self.button.set_tooltip_text(Some(&called.map_or_else(|| SLOT_TIP.to_owned(), |c| format!("{c} in the prompt. {SLOT_TIP}"))));
     }
 
     fn new(hint: &str) -> Slot {
@@ -49,7 +53,7 @@ impl Slot {
         picture.set_vexpand(true);
         inside.append(&label);
         inside.append(&picture);
-        let button = gtk::Button::builder().child(&inside).hexpand(true).css_classes(["slot"]).tooltip_text("Drop an image here, click to choose one, or press Ctrl+V outside a text box").build();
+        let button = gtk::Button::builder().child(&inside).hexpand(true).css_classes(["slot"]).tooltip_text(SLOT_TIP).build();
         button.update_property(&[gtk::accessible::Property::Label(hint)]);
         let clear = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Remove this image").halign(gtk::Align::End).valign(gtk::Align::Start).margin_top(3).margin_end(3).visible(false).build();
         let over = gtk::Overlay::builder().child(&button).build();
@@ -61,7 +65,10 @@ impl Slot {
     }
 
     pub fn show(&self, image: Option<&std::path::Path>) {
-        self.picture.set_filename(image);
+        // Reading the file again for every change on the bench would be slow with ten of these.
+        if self.picture.file().and_then(|f| f.path()).as_deref() != image {
+            self.picture.set_filename(image);
+        }
         self.picture.set_visible(image.is_some());
         self.hint.set_visible(image.is_none());
         self.clear.set_visible(image.is_some());
@@ -79,11 +86,12 @@ pub struct Bench {
     pub task_row: gtk::Box,
     pub tasks: Vec<gtk::ToggleButton>,
     pub edit_part: gtk::Box,
-    pub first: Slot,
-    pub second: Slot,
+    /// As many as any mode takes. The ones past the first empty slot stay out of sight.
+    pub pictures: Vec<Slot>,
+    pub hold_still: gtk::CheckButton,
     pub convert_row: gtk::Box,
     pub convert: gtk::DropDown,
-    /// How to reach a photo with Klein: the wording alone, or a LoRA as well.
+    /// How to reach a photo: the wording alone, or a LoRA as well.
     pub real_row: gtk::Box,
     pub real: [gtk::ToggleButton; 2],
     pub adapter_part: gtk::Box,
@@ -93,6 +101,7 @@ pub struct Bench {
     pub buffers: [gtk::TextBuffer; Mode::ALL.len()],
     pub words: gtk::Box,
     pub magic: gtk::CheckButton,
+    pub transparent: gtk::CheckButton,
     pub prompt_hint: gtk::Label,
     pub negative: gtk::Entry,
     pub style_row: gtk::Box,
@@ -107,6 +116,7 @@ pub struct Bench {
     pub upscale_part: gtk::Box,
     pub upscale_to: gtk::DropDown,
     pub upscale_strength: gtk::Scale,
+    pub old_print: gtk::CheckButton,
     pub upscale_note: gtk::Label,
     pub start_part: gtk::Box,
     pub start: Slot,
@@ -120,6 +130,8 @@ pub struct Bench {
     pub area: gtk::DropDown,
     pub flip: gtk::Button,
     pub match_source: gtk::CheckButton,
+    pub extend: gtk::CheckButton,
+    pub extend_note: gtk::Label,
     pub size: gtk::Label,
     pub loras: gtk::Box,
     pub add_lora: gtk::MenuButton,
@@ -230,11 +242,13 @@ impl Bench {
         body.append(&task_row);
 
         // Edit: what to change, and with which adapter.
-        let first = Slot::new("Image to edit");
-        let second = Slot::new("Second reference");
-        let slots = gtk::Box::builder().spacing(6).homogeneous(true).build();
-        slots.append(&first.root);
-        slots.append(&second.root);
+        let pictures: Vec<Slot> = (1..=Mode::QwenEdit.pictures()).map(|n| Slot::new(&format!("Image {n}"))).collect();
+        let slots = gtk::Grid::builder().row_spacing(6).column_spacing(6).column_homogeneous(true).build();
+        for (n, slot) in pictures.iter().enumerate() {
+            slots.attach(&slot.root, n as i32 % 2, n as i32 / 2, 1, 1);
+        }
+        let hold_still = gtk::CheckButton::with_label("Hold still");
+        hold_still.set_tooltip_text(Some("Adds a LoRA that keeps everything you did not mention in place. Leave it off when something should move, such as a pose"));
         let adapter_row = gtk::Box::builder().css_classes(["linked"]).homogeneous(true).build();
         let mut adapters: Vec<gtk::ToggleButton> = vec![];
         for lora in EditLora::ALL {
@@ -266,6 +280,7 @@ impl Bench {
         let real_row = gtk::Box::builder().css_classes(["linked"]).homogeneous(true).build();
         real.iter().for_each(|b| real_row.append(b));
         edit_part.append(&slots);
+        edit_part.append(&hold_still);
         edit_part.append(&convert_row);
         edit_part.append(&real_row);
         edit_part.append(&adapter_part);
@@ -279,6 +294,8 @@ impl Bench {
         let upscale_part = gtk::Box::new(gtk::Orientation::Vertical, 5);
         upscale_part.append(&row(&[&name("Upscale to"), &upscale_to]));
         upscale_part.append(&row(&[&name("Strength"), &upscale_strength]));
+        let old_print = gtk::CheckButton::with_label("Old print, with scratches or fading");
+        upscale_part.append(&old_print);
         upscale_part.append(&upscale_note);
         body.append(&upscale_part);
 
@@ -309,6 +326,8 @@ impl Bench {
         words.append(&style_row);
         let magic = gtk::CheckButton::with_label("Magic prompt");
         words.append(&magic);
+        let transparent = gtk::CheckButton::with_label("Transparent background");
+        words.append(&transparent);
         words.append(&negative);
         body.append(&words);
 
@@ -350,9 +369,14 @@ impl Bench {
         let size = gtk::Label::builder().xalign(0.0).css_classes(["note"]).build();
         let size_part = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let snapback = gtk::CheckButton::with_label("Keep untouched areas exact");
+        let extend = gtk::CheckButton::with_label("Extend around the image");
+        extend.set_tooltip_text(Some("Keeps the image as it is, in the middle of a new shape or size, and fills the space around it. The prompt can say what goes there"));
+        let extend_note = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["note"]).build();
         size_part.append(&match_source);
+        size_part.append(&extend);
         size_part.append(&snapback);
         size_part.append(&row(&[&shape, &area, &flip, &size]));
+        size_part.append(&extend_note);
         body.append(&size_part);
 
         // The files behind the flowers. Picking a base model here holds it while the steps change.
@@ -443,7 +467,7 @@ impl Bench {
         Bench {
             root, task_row, tasks, convert_row, convert, real_row, real, adapter_part, words, magic, background,
             upscale_part, upscale_to, upscale_strength, upscale_note, steps_part, size_part, snapback, tuning: g,
-            edit_part, first, second, adapters, adapter_note, prompt, buffers, prompt_hint, negative, style_row, style, hold_row, hold,
+            edit_part, pictures, hold_still, transparent, old_print, extend, extend_note, adapters, adapter_note, prompt, buffers, prompt_hint, negative, style_row, style, hold_row, hold,
             boxes_part, draw_boxes, boxes_menu, boxes, start_part, start, change, steps, steps_note, shape, area, flip,
             match_source, size, loras, add_lora, seed, keep_seed, count, model, text_encoder, vae, step_count, cfg, sampler, scheduler,
             edit_more, hold_a, grounding, place, place_a, generate, generate_label, flower, stop, status, progress,

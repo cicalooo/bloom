@@ -1082,5 +1082,205 @@
    "LATENT",
    "LATENT"
   ]
+ },
+ "TextEncodeQwenImage21": {
+  "inputs": {
+   "clip": {
+    "type": "CLIP",
+    "required": true
+   },
+   "prompt": {
+    "type": "STRING",
+    "required": true
+   },
+   "negative_prompt": {
+    "type": "STRING",
+    "required": true
+   },
+   "resolution": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 4096
+   },
+   "images.image_1": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_2": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_3": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_4": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_5": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_6": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_7": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_8": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_9": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_10": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_11": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_12": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_13": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_14": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_15": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "images.image_16": {
+    "type": "IMAGE",
+    "required": false
+   },
+   "vae": {
+    "type": "VAE",
+    "required": false
+   }
+  },
+  "outputs": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
+  ]
+ },
+ "ManualSigmas": {
+  "inputs": {
+   "sigmas": {
+    "type": "STRING",
+    "required": true
+   }
+  },
+  "outputs": [
+   "SIGMAS"
+  ]
+ },
+ "EmptyLatentImage": {
+  "inputs": {
+   "width": {
+    "type": "INT",
+    "required": true,
+    "min": 16,
+    "max": 16384
+   },
+   "height": {
+    "type": "INT",
+    "required": true,
+    "min": 16,
+    "max": 16384
+   },
+   "batch_size": {
+    "type": "INT",
+    "required": true,
+    "min": 1,
+    "max": 4096
+   }
+  },
+  "outputs": [
+   "LATENT"
+  ]
+ },
+ "JoinImageWithAlpha": {
+  "inputs": {
+   "image": {
+    "type": "IMAGE",
+    "required": true
+   },
+   "alpha": {
+    "type": "MASK",
+    "required": true
+   }
+  },
+  "outputs": [
+   "IMAGE"
+  ]
+ },
+ "SplitImageWithAlpha": {
+  "inputs": {
+   "image": {
+    "type": "IMAGE",
+    "required": true
+   }
+  },
+  "outputs": [
+   "IMAGE",
+   "MASK"
+  ]
+ },
+ "ImagePadForOutpaint": {
+  "inputs": {
+   "image": {
+    "type": "IMAGE",
+    "required": true
+   },
+   "left": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   },
+   "top": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   },
+   "right": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   },
+   "bottom": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   },
+   "feathering": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   }
+  },
+  "outputs": [
+   "IMAGE",
+   "MASK"
+  ]
  }
 }

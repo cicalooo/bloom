@@ -1,10 +1,11 @@
-//! Drawing layout boxes over a blank canvas, a traced image or the last result.
-use crate::layout::{Item, Label, Layout, MIN_SIDE, Rect, ideogram_box};
+//! Drawing layout boxes over a blank canvas, a traced image or the last result, and areas over a picture to edit.
+use crate::layout::{Item, Label, Layout, MARKS, MIN_SIDE, Rect, ideogram_box};
 use crate::recipe::Model;
 use gtk::cairo::{Context, LinearGradient};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 
 const COLOURS: [(f64, f64, f64); 8] = [
@@ -18,11 +19,9 @@ const COLOURS: [(f64, f64, f64); 8] = [
     (1.0, 0.62, 0.69),
 ];
 
-pub fn colour(n: usize) -> (f64, f64, f64) {
-    COLOURS[n % COLOURS.len()]
-}
-
 const GRID: i32 = 16;
+
+const TYPE_KEYS: &str = "1, 2, 3";
 
 /// What the Keys button lists.
 const KEYS: [(&str, &str); 14] = [
@@ -34,7 +33,7 @@ const KEYS: [(&str, &str); 14] = [
     ("Click again", "Choose the box underneath"),
     ("Tab, Shift+Tab", "Next box, previous box"),
     ("Enter", "Write the caption, Enter again to come back"),
-    ("1, 2, 3", "Object, Person, Text"),
+    (TYPE_KEYS, "Object, Person, Text"),
     ("Arrows", "Move by 1 px, with Shift by 16"),
     ("Ctrl+arrows", "Resize by 1 px, with Shift by 16"),
     ("L, H, Delete", "Lock, leave out, remove"),
@@ -112,6 +111,11 @@ pub struct Canvas {
     pub root: gtk::Box,
     pub backdrop: gtk::Picture,
     pub fade: gtk::Scale,
+    /// The picture areas are marked on, in the backdrop's place.
+    picture: gtk::Picture,
+    /// The backdrop's strength and its name.
+    fader: gtk::Box,
+    keys: gtk::Grid,
     pub area: gtk::DrawingArea,
     frame: gtk::AspectFrame,
     readout: gtk::Label,
@@ -129,7 +133,9 @@ impl Canvas {
         let backdrop = gtk::Picture::builder().content_fit(gtk::ContentFit::Cover).can_shrink(true).build();
         let area = gtk::DrawingArea::builder().focusable(true).css_classes(["boxes"]).build();
         area.update_property(&[gtk::accessible::Property::Label("Box canvas. Drag to draw a box, Tab chooses one, arrows move it, Enter writes its caption, Delete removes it")]);
+        let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Cover).can_shrink(true).visible(false).build();
         let stack = gtk::Overlay::builder().child(&backdrop).build();
+        stack.add_overlay(&picture);
         stack.add_overlay(&area);
         stack.add_css_class("prompt");
         let frame = gtk::AspectFrame::builder().ratio(1.0).obey_child(false).child(&stack).vexpand(true).hexpand(true).build();
@@ -163,8 +169,10 @@ impl Canvas {
         foot.append(&tools);
         foot.append(&keys);
         foot.append(&readout);
-        foot.append(&gtk::Label::builder().label("Backdrop").css_classes(["field-name"]).build());
-        foot.append(&fade);
+        let fader = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        fader.append(&gtk::Label::builder().label("Backdrop").css_classes(["field-name"]).build());
+        fader.append(&fade);
+        foot.append(&fader);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
         root.append(&frame);
         root.append(&foot);
@@ -173,6 +181,9 @@ impl Canvas {
             root,
             backdrop,
             fade,
+            picture,
+            fader,
+            keys: table,
             area,
             frame,
             readout,
@@ -224,6 +235,34 @@ impl Canvas {
             s.undo.clear();
             s.redo.clear();
         }
+        let marks = self.marks();
+        self.picture.set_visible(marks);
+        self.backdrop.set_visible(!marks);
+        self.fader.set_visible(!marks);
+        let types = KEYS.iter().position(|k| k.0 == TYPE_KEYS).unwrap_or(0) as i32;
+        (0..2).filter_map(|col| self.keys.child_at(col, types)).for_each(|w| w.set_visible(!marks));
+        self.tell_position();
+    }
+
+    /// Whether the boxes are areas to change on a picture, rather than a layout.
+    pub fn marks(&self) -> bool {
+        self.model.get() == Model::Qwen
+    }
+
+    /// The picture areas are marked on.
+    pub fn mark_on(&self, picture: Option<&Path>) {
+        if self.picture.file().and_then(|f| f.path()).as_deref() != picture {
+            self.picture.set_filename(picture);
+        }
+    }
+
+    /// Areas have the colour of the outline Qwen will see.
+    pub fn colour(&self, n: usize) -> (f64, f64, f64) {
+        if self.marks() {
+            let [r, g, b] = MARKS[n % MARKS.len()].1.map(|v| v as f64 / 255.0);
+            return (r, g, b);
+        }
+        COLOURS[n % COLOURS.len()]
     }
 
     pub fn layout(&self) -> Layout {
@@ -327,6 +366,10 @@ impl Canvas {
     fn tell_position(&self) {
         let s = self.state.borrow();
         let text = match s.selected.and_then(|n| s.layout.items.get(n)) {
+            Some(i) if self.marks() => {
+                let colour = MARKS[s.selected.unwrap_or(0) % MARKS.len()].0;
+                format!("Left {}, top {}, {} × {}. Qwen sees it outlined in {colour}", i.rect.x0, i.rect.y0, i.rect.width(), i.rect.height())
+            }
             Some(i) => {
                 let (r, cx, cy) = (i.rect, s.size.0 as i32 / 2, s.size.1 as i32 / 2);
                 format!(
@@ -453,9 +496,9 @@ impl Canvas {
             gdk::Key::d => self.draw_tool.set_active(true),
             gdk::Key::l => edit(&|i| i.locked = !i.locked),
             gdk::Key::h => edit(&|i| i.hidden = !i.hidden),
-            gdk::Key::_1 | gdk::Key::KP_1 => edit(&|i| i.label = Label::Object),
-            gdk::Key::_2 | gdk::Key::KP_2 => edit(&|i| i.label = Label::Character),
-            gdk::Key::_3 | gdk::Key::KP_3 => edit(&|i| i.label = Label::Text),
+            gdk::Key::_1 | gdk::Key::KP_1 if !self.marks() => edit(&|i| i.label = Label::Object),
+            gdk::Key::_2 | gdk::Key::KP_2 if !self.marks() => edit(&|i| i.label = Label::Character),
+            gdk::Key::_3 | gdk::Key::KP_3 if !self.marks() => edit(&|i| i.label = Label::Text),
             gdk::Key::Return | gdk::Key::KP_Enter if self.selected().is_some() => self.say(Change::Drawn),
             // Past the last box, or before the first, Tab leaves the canvas as usual.
             gdk::Key::Tab if self.selected().map_or(0, |n| n + 1) < self.state.borrow().layout.items.len() => self.select(Some(self.selected().map_or(0, |n| n + 1))),
@@ -621,7 +664,7 @@ impl Canvas {
         let others = (0..s.layout.items.len()).filter(|n| Some(*n) != s.selected);
         for n in others.chain(s.selected).filter(shown) {
             let (item, chosen) = (&s.layout.items[n], s.selected == Some(n));
-            let (r, g, b) = colour(n);
+            let (r, g, b) = self.colour(n);
             let (x, y) = (item.rect.x0 as f64 * scale, item.rect.y0 as f64 * scale);
             let (w, h) = (item.rect.width() as f64 * scale, item.rect.height() as f64 * scale);
             cr.rectangle(x, y, w, h);
@@ -634,7 +677,8 @@ impl Canvas {
             cr.set_dash(if item.locked { &[6.0, 4.0] } else { &[] }, 0.0);
             cr.stroke()?;
             cr.set_dash(&[], 0.0);
-            name_box(area, cr, n, item, (x, y, w, h))?;
+            let head = if self.marks() { (n + 1).to_string() } else { format!("{} {}", n + 1, item.label.title()) };
+            name_box(area, cr, (&head, item, (r, g, b)), (x, y, w, h))?;
             if chosen && !item.locked {
                 for (hx, hy) in [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)] {
                     cr.rectangle(x + w * hx - 4.5, y + h * hy - 4.5, 9.0, 9.0);
@@ -691,11 +735,11 @@ fn shade(cr: &Context, (x, y, w, h): (f64, f64, f64, f64), (r, g, b): (f64, f64,
     Ok(())
 }
 
-/// The box's number, type and words, along the inside of its top edge, or its left edge if it is narrow.
-fn name_box(area: &gtk::DrawingArea, cr: &Context, n: usize, item: &Item, (x, y, w, h): (f64, f64, f64, f64)) -> Result<(), gtk::cairo::Error> {
+/// What a box is and its words, along the inside of its top edge, or its left edge if it is narrow.
+fn name_box(area: &gtk::DrawingArea, cr: &Context, (head, item, (r, g, b)): (&str, &Item, (f64, f64, f64)), (x, y, w, h): (f64, f64, f64, f64)) -> Result<(), gtk::cairo::Error> {
     let words = if item.label == Label::Text && !item.text.is_empty() { &item.text } else { &item.caption };
     let text = area.create_pango_layout(None);
-    text.set_markup(&format!("<b>{} {}</b>  {}", n + 1, item.label.title(), glib::markup_escape_text(words)));
+    text.set_markup(&format!("<b>{head}</b>  {}", glib::markup_escape_text(words)));
     text.set_single_paragraph_mode(true);
     text.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let thick = text.pixel_size().1 as f64 + 2.0;
@@ -711,7 +755,6 @@ fn name_box(area: &gtk::DrawingArea, cr: &Context, n: usize, item: &Item, (x, y,
         cr.translate(x + 2.0, y + h - 2.0);
         cr.rotate(-std::f64::consts::FRAC_PI_2);
     }
-    let (r, g, b) = colour(n);
     cr.rectangle(0.0, 0.0, long - 4.0, thick);
     cr.set_source_rgba(r, g, b, 0.92);
     cr.fill()?;

@@ -174,9 +174,14 @@ impl Engine {
         let base = format!("http://127.0.0.1:{port}");
 
         let mut images = vec![];
-        for s in &r.sources {
-            let bytes = tokio::fs::read(&s.path).await.with_context(|| format!("{} is gone. Add the image again", s.path.display()))?;
-            let name = s.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        for (n, s) in r.sources.iter().enumerate() {
+            let mut bytes = tokio::fs::read(&s.path).await.with_context(|| format!("{} is gone. Add the image again", s.path.display()))?;
+            let mut name = s.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if n == 0 && r.marks() {
+                let (layout, path, size) = (r.layout.clone(), s.path.clone(), (r.width, r.height));
+                bytes = tokio::task::spawn_blocking(move || layout.marked(&path, size)).await??;
+                name = format!("marked-{name}");
+            }
             let form = reqwest::multipart::Form::new()
                 .part("image", reqwest::multipart::Part::bytes(bytes).file_name(name))
                 .text("overwrite", "true");
@@ -404,6 +409,7 @@ mod tests {
         std::fs::write(&photo, PIXEL).unwrap();
         let settings = Settings { outputs: out.clone(), ..Settings::default() };
         let (engine, events) = Engine::start(settings.clone());
+        static MARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let paths = engine.rt.block_on(async {
             let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             engine.port.store(server.local_addr().unwrap().port(), Relaxed);
@@ -442,7 +448,13 @@ mod tests {
                         s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
                         s.write_all(&body).await.unwrap();
                         // Drain the rest of an upload so closing does not reset the connection.
-                        while matches!(tokio::time::timeout(std::time::Duration::from_millis(50), s.read(&mut head)).await, Ok(Ok(1..))) {}
+                        let mut all = head[..n].to_vec();
+                        while let Ok(Ok(more @ 1..)) = tokio::time::timeout(std::time::Duration::from_millis(50), s.read(&mut head)).await {
+                            all.extend_from_slice(&head[..more]);
+                        }
+                        if String::from_utf8_lossy(&all).contains("\"marked-photo.png\"") {
+                            MARKED.fetch_add(1, Relaxed);
+                        }
                     });
                 }
             });
@@ -452,8 +464,15 @@ mod tests {
             let files = graph::Files::default();
             let first = engine.make(&job, &files, &settings).await.unwrap();
             let second = engine.make(&job, &files, &settings).await.unwrap();
+            // Of two pictures only the first has areas marked on it.
+            let mut edit = Recipe { mode: crate::recipe::Mode::QwenEdit, ..job.recipe.clone() };
+            edit.sources.push(edit.sources[0].clone());
+            edit.layout.items.push(Default::default());
+            engine.make(&Job { id: 6, recipe: edit }, &files, &settings).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             [first, second]
         });
+        assert_eq!(MARKED.load(Relaxed), 1);
         assert_ne!(paths[0], paths[1], "a second image in the same second must not overwrite the first");
         assert_eq!(png_meta::read(&paths[0]).unwrap().seed, 42);
         std::fs::remove_dir_all(&out).unwrap();

@@ -1,5 +1,6 @@
 //! The downloads bloom offers by name. Anything else can be added from its Hugging Face address.
 use crate::library::{Folder, Library};
+use crate::recipe::{EXTEND_FULL, EXTEND_SIX, EXTEND_TURBO, HOLD_STILL_LORA, RESTORE_LORA};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct File {
@@ -52,6 +53,8 @@ const IDEOGRAM: &str = "ideogram-ai/Ideogram-4.6-dev-Comfy";
 const FLUX2: &str = "Comfy-Org/Flux-2-Dev";
 const KLEIN: &str = "black-forest-labs/FLUX.2-klein-9b-fp8";
 const KLEIN_BASE: &str = "black-forest-labs/FLUX.2-klein-base-9b-fp8";
+const QWEN: &str = "Comfy-Org/Qwen-Image-2.1";
+const QWEN_EXTEND: &str = "PrunaAI/P-Q-Image-2.1-Outpaint";
 const GATED: [&str; 3] = [IDEOGRAM, KLEIN, KLEIN_BASE];
 
 type Row = (&'static str, &'static str, Folder, u64);
@@ -61,6 +64,7 @@ const MOSS_TEXT: Row = (MOSS, "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors", 
 const MOSS_VAE: Row = (MOSS, "vae/flux2-vae_small.safetensors", Folder::Vae, 250);
 const FLUX2_VAE: Row = (MOSS, "vae/flux2-vae.safetensors", Folder::Vae, 336);
 const IDEOGRAM_TEXT: Row = ("Comfy-Org/Qwen3-VL", "text_encoders/qwen3vl_8b_int8_convrot.safetensors", Folder::TextEncoders, 9351);
+const QWEN_VAE: Row = ("madebyollin/texture-fix-vae-for-qwen-image-2.1", "texture_fix_vae_for_qwen_image_2.1_bf16.safetensors", Folder::Vae, 676);
 const KLEIN_TEXT: Row = ("Comfy-Org/Flux-2-Klein-9B", "split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors", Folder::TextEncoders, 8665);
 
 macro_rules! style {
@@ -161,7 +165,54 @@ pub static GROUPS: &[Group] = &[
             Item {
                 title: "Anything to Real",
                 about: "A second way to turn drawings and 3D into photos. Convert works without it",
-                files: &[("WarmBloodAban/Flux2_Klein_Anything_to_Real_Characters", crate::styles::REAL_LORA, Folder::Loras, 166)],
+                files: &[("WarmBloodAban/Flux2_Klein_Anything_to_Real_Characters", "Flux2 Klein动漫转写实真人 AnythingtoRealCharacters.safetensors", Folder::Loras, 166)],
+            },
+        ],
+    },
+    Group {
+        title: "Qwen Image 2.1, for non-commercial use",
+        items: &[
+            Item {
+                title: "Qwen Image 2.1 Turbo",
+                about: "Creates and edits in 8 steps, with up to 10 pictures and real transparency",
+                files: &[(QWEN, "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors", Folder::Models, 7257), IDEOGRAM_TEXT, QWEN_VAE],
+            },
+            Item {
+                title: "Qwen Image 2.1",
+                about: "The full model, for 25 steps and for the 6-step adapters",
+                files: &[(QWEN, "diffusion_models/qwen_image_2.1_int8_convrot.safetensors", Folder::Models, 7257), IDEOGRAM_TEXT, QWEN_VAE],
+            },
+            Item {
+                title: "6-step adapters",
+                about: "Run the full model in 6 steps. One is for creating, the other for editing",
+                files: &[
+                    (QWEN, "loras/p_q_image_2.1_6_steps_upsampled_v0.2_comfyui_bf16.safetensors", Folder::Loras, 344),
+                    (QWEN, "loras/p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors", Folder::Loras, 344),
+                ],
+            },
+            Item {
+                title: "Extend adapters",
+                about: "Fill new space around a picture. One for each choice of steps",
+                files: &[
+                    (QWEN_EXTEND, EXTEND_TURBO, Folder::Loras, 168),
+                    (QWEN_EXTEND, EXTEND_SIX, Folder::Loras, 168),
+                    (QWEN_EXTEND, EXTEND_FULL, Folder::Loras, 168),
+                ],
+            },
+            Item {
+                title: "Hold still adapter",
+                about: "Stops a picture shifting while it is edited",
+                files: &[("ausboss/Qwen-Image-2.1-Consistency-LoRA", HOLD_STILL_LORA, Folder::Loras, 159)],
+            },
+            Item {
+                title: "Restore adapter",
+                about: "Repairs blurry, noisy and old pictures at 2 MP",
+                files: &[("ausboss/Qwen-Image-2.1-Restore-LoRA", RESTORE_LORA, Folder::Loras, 159)],
+            },
+            Item {
+                title: "Anything to Real",
+                about: "A second way to turn drawings and 3D into photos. Convert works without it",
+                files: &[("WarmBloodAban/Qwen-Image-2.1-LoRAs", "Qwen2.1_Anything2RealCharacters.safetensors", Folder::Loras, 319)],
             },
         ],
     },
@@ -224,11 +275,13 @@ pub fn find(name: &str) -> Option<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipe::{EditLora, Mode, Recipe, speeds};
+    use crate::recipe::{EditLora, Mode, Model, Recipe, speeds};
 
     #[test]
     fn every_recipe_can_be_downloaded() {
-        assert!(find(crate::styles::REAL_LORA).is_some());
+        for lora in Model::ALL.into_iter().filter_map(crate::styles::real_lora).map(|l| l.0).chain([EXTEND_FULL, EXTEND_SIX, EXTEND_TURBO, HOLD_STILL_LORA]) {
+            assert!(find(lora).is_some(), "{lora}");
+        }
         let gated: Vec<&str> = GROUPS.iter().flat_map(|g| g.items).filter(|i| i.terms().is_some()).map(|i| i.title).collect();
         assert_eq!(gated, ["Ideogram 4.6", "Klein 9B", "Klein 9B Base"]);
         for mode in Mode::ALL {
