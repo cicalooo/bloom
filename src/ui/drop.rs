@@ -41,15 +41,25 @@ fn types(formats: &gdk::ContentFormats) -> Vec<glib::GString> {
 
 impl Offer {
     async fn bytes(&self, mime: &str) -> Option<Vec<u8>> {
-        let (from, _) = match self {
-            Offer::Copied(c) => c.read_future(&[mime], glib::Priority::DEFAULT).await,
-            Offer::Dragged(d) => d.read_future(&[mime], glib::Priority::DEFAULT).await,
+        // An app that stops answering must not leave a paste waiting for ever.
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let open = async {
+            match self {
+                Offer::Copied(c) => c.read_future(&[mime], glib::Priority::DEFAULT).await,
+                Offer::Dragged(d) => d.read_future(&[mime], glib::Priority::DEFAULT).await,
+            }
+        };
+        let (from, _) = glib::future_with_timeout(PATIENCE, open).await.ok()?.ok()?;
+        // Piece by piece, never with a splice or GTK's own image reading. On X11 larger images come in pieces of 256 KB,
+        // and GTK drops a read that is asked for while it hands over the one before, so those never finish.
+        let mut all = vec![];
+        loop {
+            let piece = glib::future_with_timeout(PATIENCE, from.read_bytes_future(1 << 18, glib::Priority::DEFAULT)).await.ok()?.ok()?;
+            if piece.is_empty() {
+                return Some(all).filter(|b| !b.is_empty());
+            }
+            all.extend_from_slice(&piece);
         }
-        .ok()?;
-        let all = gio::MemoryOutputStream::new_resizable();
-        let both = gio::OutputStreamSpliceFlags::CLOSE_SOURCE | gio::OutputStreamSpliceFlags::CLOSE_TARGET;
-        all.splice_future(&from, both, glib::Priority::DEFAULT).await.ok()?;
-        Some(all.steal_as_bytes().to_vec()).filter(|b| !b.is_empty())
     }
 
     /// Saved files first, as they are the original, then the image itself, then whatever the text points to.
