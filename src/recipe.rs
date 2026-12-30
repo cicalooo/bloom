@@ -394,11 +394,18 @@ pub struct LoraUse {
     pub on: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A picture in a slot. One with no path is a slot left open before a filled one, so the later ones keep their place.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
+}
+
+impl Source {
+    pub fn is_empty(&self) -> bool {
+        self.path.as_os_str().is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -534,12 +541,27 @@ impl Recipe {
         self.speed().filter(|_| whole).and_then(|n| speeds(self.mode)[n].sigmas)
     }
 
+    /// The picture in a slot, if it has one.
+    pub fn source(&self, slot: usize) -> Option<&Source> {
+        self.sources.get(slot).filter(|s| !s.is_empty())
+    }
+
+    /// The pictures that get sent, in the order of their slots.
+    pub fn given(&self) -> impl Iterator<Item = &Source> {
+        self.sources.iter().filter(|s| !s.is_empty())
+    }
+
+    /// The first slot without a picture. Past the last one when all are full.
+    pub fn free_slot(&self) -> usize {
+        self.sources.iter().position(Source::is_empty).unwrap_or(self.sources.len())
+    }
+
     /// The text the model reads: the plain prompt, or the layout JSON once there are boxes.
     pub fn model_prompt(&self) -> String {
         match self.mode {
             Mode::IdeogramUpscale => return UPSCALE_PROMPT.into(),
             Mode::QwenUpscale => return if self.upscale.old_print { RESTORE_PRINT_PROMPT } else { RESTORE_PROMPT }.into(),
-            Mode::QwenEdit => return self.qwen_edit_prompt(),
+            Mode::QwenEdit => return self.numbered(self.qwen_edit_prompt()),
             _ => {}
         }
         let look = styles::text(&self.style).filter(|_| self.mode.has_styles());
@@ -557,6 +579,24 @@ impl Recipe {
         }
         let prompt = if self.marks() { self.layout.to_marks(own) } else { own.to_owned() };
         if self.see_through() { styles::join(&prompt, CUT_OUT) } else { prompt }
+    }
+
+    /// Qwen numbers only the pictures it gets, so after an open slot `<image3>` has to become `<image2>`.
+    fn numbered(&self, mut text: String) -> String {
+        let slots = (1..).zip(&self.sources).filter(|(_, s)| !s.is_empty()).map(|(slot, _)| slot);
+        for (sent, slot) in (1..).zip(slots).filter(|(sent, slot): &(usize, usize)| sent != slot) {
+            text = text.replace(&format!("<image{slot}>"), &format!("<image{sent}>"));
+        }
+        text
+    }
+
+    /// Whether the wording names a slot that was left open. Its number would go to the next picture.
+    fn names_open_slot(&self) -> bool {
+        if self.mode != Mode::QwenEdit {
+            return false;
+        }
+        let text = self.qwen_edit_prompt();
+        (1..).zip(&self.sources).any(|(slot, s): (usize, _)| s.is_empty() && text.contains(&format!("<image{slot}>")))
     }
 
     /// The boxes in the format of the open model.
@@ -600,7 +640,7 @@ impl Recipe {
 
     /// The size of the picture inside the larger canvas. It shrinks to fit, and is never enlarged.
     pub fn inset(&self) -> Option<(u32, u32)> {
-        let src = self.sources.first().filter(|_| self.extends())?;
+        let src = self.source(0).filter(|_| self.extends())?;
         let (w, h) = (src.width.max(1) as f64, src.height.max(1) as f64);
         let scale = (self.width as f64 / w).min(self.height as f64 / h).min(1.0);
         let side = |v: f64, most: u32| ((v * scale).round() as u32).clamp(1, most);
@@ -641,7 +681,7 @@ impl Recipe {
 
     /// Gives the output the shape of the first picture, where this mode follows it.
     pub fn follow_source(&mut self) {
-        let Some(src) = self.sources.first() else { return };
+        let Some(src) = self.source(0) else { return };
         (self.width, self.height) = match self.mode {
             Mode::IdeogramUpscale => size_up(src, self.upscale.megapixels, 16),
             Mode::QwenUpscale => size_up(src, self.upscale.megapixels, 32),
@@ -656,8 +696,9 @@ impl Recipe {
     /// What is missing before this can run, in words for the bench.
     pub fn blocker(&self) -> Option<&'static str> {
         match self.mode.task() {
-            Task::Upscale => self.sources.is_empty().then_some("Add an image to upscale first"),
-            Task::Edit if self.sources.is_empty() => Some("Add an image to edit first"),
+            Task::Upscale => self.source(0).is_none().then_some("Add an image to upscale first"),
+            Task::Edit if self.source(0).is_none() => Some("Add an image to edit first"),
+            Task::Edit if self.names_open_slot() => Some("The prompt names an image whose slot is empty. Fill it, or change the prompt"),
             // The Extend LoRAs were made for pictures that fill up to nine tenths.
             Task::Edit if self.extends() => self.filled().is_some_and(|f| f > 0.9).then_some("Pick another shape or a larger size first, to make room"),
             Task::Edit if !self.prompt.trim().is_empty() => None,
@@ -735,6 +776,25 @@ mod tests {
         assert_eq!(with(Mode::QwenEdit, 1000, 700), (992, 672));
         let (w, h) = with(Mode::IdeogramUpscale, 640, 480);
         assert!((w * h) as f64 > 3.9 * MP && (w * h) as f64 <= 4.0 * MP && w % 16 == 0 && h % 16 == 0, "{w} × {h}");
+    }
+
+    #[test]
+    fn an_open_slot_moves_no_picture_and_names_the_right_ones() {
+        let picture = |n: u32| Source { path: format!("{n}.png").into(), width: 256 * n, height: 256 };
+        let mut r = Recipe { prompt: "Put <image3> on <image1>, lit like <image4>".into(), ..Recipe::new(Mode::QwenEdit) };
+        r.sources = vec![picture(1), Source::default(), picture(3), picture(4)];
+        assert_eq!((r.free_slot(), r.source(1), r.source(2), r.given().count()), (1, None, Some(&picture(3)), 3));
+        assert_eq!((r.model_prompt().as_str(), r.blocker()), ("Put <image2> on <image1>, lit like <image3>", None));
+        r.prompt.push_str(" and <image2>");
+        assert!(r.blocker().unwrap().contains("slot is empty"));
+        r.sources[1] = picture(2);
+        assert_eq!((r.free_slot(), r.blocker(), r.model_prompt()), (4, None, r.prompt.clone()));
+
+        r.sources[0] = Source::default();
+        let was = (r.width, r.height);
+        r.follow_source();
+        assert_eq!((r.free_slot(), r.blocker(), (r.width, r.height)), (0, Some("Add an image to edit first"), was));
+        assert_eq!(serde_json::from_str::<Recipe>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
     }
 
     #[test]

@@ -90,7 +90,7 @@ Changes a picture you give it. Say what to change and what should stay.
 
 Qwen has more ways to edit:
 
-- **Several pictures.** Add up to 10. In the prompt, call them `<image1>`, `<image2>` and so on, in the order of the slots. The first is the one being edited.
+- **Several pictures.** Add up to 10. In the prompt, call them `<image1>`, `<image2>` and so on, in the order of the slots. The first is the one being edited. Take one out and the others keep their slot.
 - **Mark areas** lets you draw a box around each part to change and say what to do there. Qwen gets a copy of the picture with each area outlined in its own colour. Your picture itself is not changed.
 - **Transparent background** cuts out the subject, with or without a prompt.
 - **Extend around the image** keeps the picture as it is and fills the space around it. Pick a wider or taller shape, or a larger size. The prompt can say what goes there, or stay empty.
@@ -141,7 +141,7 @@ Pictures in the same folder that bloom didn't make are left alone.
 | Esc | Stop, and clear what is waiting |
 | Ctrl+1 to 6 | Krea 2, MOSS, Ideogram, Flux 2, Klein, Qwen |
 | Alt+1, 2, 3 | Create, Edit, Upscale |
-| Ctrl+V | Use a copied image, when no text or number field is active |
+| Ctrl+V | Put a copied image, or several copied files, in the first empty slots |
 | Left, Right, Delete | Browse images, move one to the trash |
 
 On the box canvas:

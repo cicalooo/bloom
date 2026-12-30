@@ -24,7 +24,7 @@ pub const UPSCALES: [(&str, f64); 3] = [("4 MP", 4.0), ("8 MP", 8.0), ("16 MP, s
 pub const SAMPLERS: [&str; 6] = ["euler", "er_sde", "euler_ancestral", "dpmpp_2m", "res_multistep", "uni_pc"];
 pub const SCHEDULERS: [&str; 5] = ["simple", "normal", "beta", "sgm_uniform", "karras"];
 
-const SLOT_TIP: &str = "Drop an image here, click to choose one, or press Ctrl+V outside a text box";
+const SLOT_TIP: &str = "Drop an image here or click to choose one. Ctrl+V fills the first empty slot";
 
 /// A small image well: click to choose a file, drop or paste to fill.
 #[derive(Clone)]

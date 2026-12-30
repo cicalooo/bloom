@@ -393,12 +393,14 @@ impl App {
         let empty = to.prompt.trim().is_empty() && to.sources.is_empty() && !to.layout.has_boxes();
         if mode != from.mode && mode.task() == task && empty {
             self.set_draft(|r| {
-                (r.prompt, r.sources) = (from.prompt, from.sources);
-                r.sources.truncate(mode.pictures());
+                r.prompt = from.prompt;
+                change_sources(r, |all| {
+                    *all = from.sources;
+                    all.truncate(mode.pictures());
+                });
                 if mode.converts() {
                     r.convert = from.convert;
                 }
-                r.follow_source();
             });
         }
     }
@@ -450,7 +452,7 @@ impl App {
 
         b.style.set_selected(STYLES.iter().position(|s| s.0 == r.style).map_or(0, |n| n as u32 + 1));
 
-        let source = |n: usize| r.sources.get(n).map(|s| s.path.as_path());
+        let source = |n: usize| r.source(n).map(|s| s.path.as_path());
         if r.mode.task() == Task::Create {
             b.start.show(source(0));
             b.change.set_value(r.change);
@@ -514,7 +516,7 @@ impl App {
             b.extend_note.set_label(&format!("The image sits in the middle at {w} × {h}, {:.0}% of the whole", filled * 100.0));
         }
         // Areas are marked on the picture itself, so there has to be one, at its own shape.
-        let can_draw = r.mode.has_boxes() && (!r.mode.edits() || r.edit.match_source && !r.sources.is_empty());
+        let can_draw = r.mode.has_boxes() && (!r.mode.edits() || r.edit.match_source && r.source(0).is_some());
         b.boxes_part.set_visible(can_draw);
         if !can_draw {
             b.draw_boxes.set_active(false);
@@ -526,7 +528,7 @@ impl App {
         if r.mode.task() == Task::Upscale {
             let ideogram = r.mode == Mode::IdeogramUpscale;
             let mut note = String::new();
-            if let Some(s) = r.sources.first() {
+            if let Some(s) = r.source(0) {
                 note = format!("{} × {} becomes {} × {}. ", s.width, s.height, r.width, r.height);
                 if ideogram && s.width as f64 * s.height as f64 > 1.2 * 1024.0 * 1024.0 {
                     note.push_str("It is redrawn from a 1 MP copy, so fine detail in a picture this large can change. ");
@@ -845,7 +847,7 @@ impl App {
                 let recipe = png_meta::read(&path);
                 let image = gdk::Texture::from_filename(&path).ok()?;
                 let ratio = |t: &gdk::Texture| t.width() as f64 / t.height() as f64;
-                let source = recipe.as_ref().and_then(|r| r.sources.first());
+                let source = recipe.as_ref().and_then(|r| r.source(0));
                 let before = source.and_then(|s| gdk::Texture::from_filename(&s.path).ok()).filter(|b| (ratio(b) / ratio(&image) - 1.0).abs() < 0.04);
                 Some((recipe, image, before))
             }
@@ -965,7 +967,7 @@ impl App {
         } else {
             // Prompts that started from a cleared image can't use it any more.
             for r in self.drafts.borrow_mut().iter_mut() {
-                change_sources(r, |all| all.retain(|s| s.path.exists()));
+                change_sources(r, |all| all.iter_mut().filter(|s| !s.path.exists()).for_each(|s| *s = Source::default()));
             }
         }
         self.open_mode(if all { Mode::Krea } else { self.mode.get() });
@@ -1027,8 +1029,6 @@ impl App {
         let how = match (how, mode.task()) {
             (Use::Auto, Task::Create) if mode == Mode::Moss || (mode.has_boxes() && self.bench.draw_boxes.is_active()) => Use::Trace,
             (Use::Auto, Task::Create) => Use::Start,
-            (Use::Auto, Task::Edit) => Use::Source(self.draft().sources.len().min(mode.pictures() - 1)),
-            (Use::Auto, Task::Upscale) => Use::Source(0),
             (how, _) => how,
         };
         let load = self.engine.rt.spawn_blocking(move || drop::ingest(&what));
@@ -1036,12 +1036,13 @@ impl App {
             match load.await {
                 Ok(Ok(source)) => {
                     app.place(source, how);
-                    // Several images dropped at once fill the slots that follow.
-                    if let Use::Source(n) | Use::Edit(n) = how
-                        && !rest.is_empty()
-                        && n + 1 < app.mode().pictures()
-                    {
-                        app.take(Some(Dropped::Files(rest)), Use::Source(n + 1));
+                    // Several images at once fill the slots that follow, or every empty one if no slot was named.
+                    let (next, slot) = match how {
+                        Use::Source(n) | Use::Edit(n) => (Use::Source(n + 1), n + 1),
+                        _ => (how, app.draft().free_slot()),
+                    };
+                    if !rest.is_empty() && slot < app.mode().pictures() {
+                        app.take(Some(Dropped::Files(rest)), next);
                     }
                 }
                 Ok(Err(e)) => app.toast(&plain(&e)),
@@ -1055,6 +1056,11 @@ impl App {
         let create = Mode::of(model, Task::Create).unwrap_or(Mode::Krea);
         // MOSS can't edit, so Krea 2 does it.
         let edit = Mode::of(model, Task::Edit).unwrap_or(Mode::Edit);
+        let how = match how {
+            // Chosen only now, so two quick pastes land side by side. A full bench swaps its last picture.
+            Use::Auto if now.task() != Task::Create => Use::Source(self.draft().free_slot().min(now.pictures() - 1)),
+            how => how,
+        };
         match how {
             Use::Source(n) | Use::Edit(n) => {
                 self.open_mode(if matches!(how, Use::Edit(_)) || now.task() == Task::Create { edit } else { now });
@@ -1536,7 +1542,11 @@ impl App {
         slot.button.add_controller(drop::target(glib::clone!(#[strong(rename_to = app)] self, move |d| app.take(d, how))));
         slot.clear.connect_clicked(glib::clone!(#[strong(rename_to = app)] self, move |_| {
             let n = if let Use::Source(n) = how { n } else { 0 };
-            app.set_draft(|r| change_sources(r, |all| drop_at(all, n)));
+            app.set_draft(|r| change_sources(r, |all| {
+                if let Some(s) = all.get_mut(n) {
+                    *s = Source::default();
+                }
+            }));
         }));
     }
 
@@ -1721,20 +1731,25 @@ impl App {
         }
     }
 
-    /// Pastes an image or copied files, unless a field has the keyboard: then the paste is the field's.
+    /// Pastes an image or copied files into the first empty slot. With a field in use, text that was copied goes there.
     fn paste(self: &Rc<Self>) -> glib::Propagation {
         let clip = self.window.clipboard();
         let Some(kind) = drop::wanted(clip.formats()) else {
             return glib::Propagation::Proceed;
         };
-        if self.typing() {
-            if !clip.formats().union_deserialize_types().contains_type(glib::Type::STRING) {
-                self.toast("Click outside the text box, then paste to use that image");
-            }
+        let has_text = clip.formats().union_deserialize_types().contains_type(glib::Type::STRING);
+        let field = gtk::prelude::GtkWindowExt::focus(&self.window).filter(|_| self.typing() && has_text);
+        // Office apps offer a picture of the text they copy. File managers offer the names of the files, which nobody wants here.
+        if field.is_some() && kind == gdk::Texture::static_type() {
             return glib::Propagation::Proceed;
         }
+        let how = if self.mode.get().task() == Task::Create { Use::Start } else { Use::Auto };
         clip.read_value_async(kind, glib::Priority::DEFAULT, gio::Cancellable::NONE, glib::clone!(#[strong(rename_to = app)] self, move |v| {
-            app.take(v.ok().as_ref().and_then(drop::read), Use::Auto);
+            match (v.ok().as_ref().and_then(drop::read), field) {
+                // A copied web link looks like a list of files too.
+                (None, Some(field)) => drop(field.activate_action("clipboard.paste", None)),
+                (what, _) => app.take(what, how),
+            }
         }));
         glib::Propagation::Stop
     }
@@ -1807,21 +1822,23 @@ fn drop_at<T>(list: &mut Vec<T>, n: usize) {
     }
 }
 
-/// Puts a picture in a slot. A second one with no first is simply the first.
+/// Puts a picture in a slot. The others stay where they are.
 fn put_source(r: &mut Recipe, n: usize, source: Source) {
     let most = r.mode.pictures();
     change_sources(r, |all| {
-        all.truncate(most);
-        let n = n.min(all.len());
-        if n < all.len() { all[n] = source } else { all.push(source) }
+        all.resize(all.len().max(n + 1).min(most), Source::default());
+        all[n.min(most - 1)] = source;
     });
 }
 
 /// Changes a draft's pictures and what follows from them. Areas marked on the first one go when it does.
 fn change_sources(r: &mut Recipe, f: impl FnOnce(&mut Vec<Source>)) {
-    let first = r.sources.first().cloned();
+    let first = r.source(0).cloned();
     f(&mut r.sources);
-    if r.mode.edits() && r.sources.first() != first.as_ref() {
+    while r.sources.last().is_some_and(Source::is_empty) {
+        r.sources.pop();
+    }
+    if r.mode.edits() && r.source(0) != first.as_ref() {
         r.layout.items.clear();
     }
     r.follow_source();

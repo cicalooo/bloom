@@ -174,7 +174,7 @@ impl Engine {
         let base = format!("http://127.0.0.1:{port}");
 
         let mut images = vec![];
-        for (n, s) in r.sources.iter().enumerate() {
+        for (n, s) in r.given().enumerate() {
             let mut bytes = tokio::fs::read(&s.path).await.with_context(|| format!("{} is gone. Add the image again", s.path.display()))?;
             let mut name = s.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             if n == 0 && r.marks() {

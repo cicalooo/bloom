@@ -19,7 +19,7 @@ pub const SAMPLER: &str = "sampler";
 pub const CAPTION: &str = "caption";
 pub const RESULT: &str = "result";
 
-/// `images` are the uploaded names of `r.sources`, in order.
+/// `images` are the uploaded names of `r.given()`, in order.
 pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
     let mut g = Map::new();
     let mut add = |id: &str, class: &str, inputs: Value| {
@@ -274,7 +274,7 @@ fn qwen(r: &Recipe, images: &[String], add: &mut impl FnMut(&str, &str, Value) -
     let negative = if r.cfg > 1.0 { r.model_negative() } else { String::new() };
     let mut ask = json!({ "clip": clip, "prompt": r.model_prompt(), "negative_prompt": negative, "resolution": 0 });
     let mut start = None;
-    for (n, (src, name)) in r.sources.iter().zip(images).take(r.mode.pictures()).enumerate() {
+    for (n, (src, name)) in r.given().zip(images).take(r.mode.pictures()).enumerate() {
         let from = format!("source{n}");
         let mut image = add(&from, "LoadImage", json!({ "image": name }));
         let inset = r.inset().filter(|_| n == 0);
@@ -556,6 +556,10 @@ mod tests {
                 }
             }
         }
+        let (_, g) = qwen_with(Mode::QwenEdit, 3, |r| (r.sources[1], r.sources[2].width) = (Source::default(), 512));
+        let asked = &g["text"]["inputs"];
+        assert!(asked.get("images.image_2").is_some() && asked.get("images.image_3").is_none(), "an open slot sends nothing");
+        assert_eq!((&g["fit1"]["inputs"]["width"], &g["source1"]["inputs"]["image"]), (&json!(512), &json!("up1.png")));
         let (_, g) = qwen_with(Mode::Qwen, 0, |r| r.steps = 9);
         assert_eq!(g[SAMPLER]["inputs"]["steps"], 9, "tuned by hand, so the fixed levels no longer fit");
         let (_, g) = qwen_with(Mode::Qwen, 0, |r| (r.negative, r.cfg) = ("fog".into(), 1.0));

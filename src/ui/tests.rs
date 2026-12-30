@@ -202,7 +202,7 @@ fn history_and_resets(app: &Rc<App>, home: &Path) {
     let trashed = home.join("XDG_DATA_HOME/Trash/files/10-00-00-1.png");
     assert!(trashed.exists(), "cleared images can be brought back");
     assert_eq!((app.mode(), app.draft().prompt.as_str()), (Mode::KleinEdit, "keep me"));
-    assert_eq!(app.draft().sources, [source(&kept)], "a cleared picture leaves the prompt that used it");
+    assert_eq!(app.draft().sources, [Source::default(), source(&kept)], "a cleared picture leaves the prompt that used it, and the other keeps its slot");
     assert_eq!((Settings::load().comfy_args.as_str(), Settings::load().outputs), ("--lowvram", out.clone()));
     assert_eq!(app.toast_text.label(), "Moved 1 image to the trash");
 
@@ -678,22 +678,37 @@ fn the_whole_window() {
     assert_eq!(offer("image/png"), Some(gdk::Texture::static_type()));
     assert_eq!(offer("text/plain"), None);
 
-    // A pasted picture works like a dropped one, unless a field has the keyboard.
+    // A pasted picture fills a slot even from inside a text field. Text that was copied goes to the field.
     app.open_mode(Mode::Krea);
     app.set_draft(|r| r.sources.clear());
     app.window.clipboard().set_texture(&gdk::Texture::from_filename(&small).unwrap());
     settle(100);
+    for field in [app.bench.prompt.upcast_ref::<gtk::Widget>(), app.bench.seed.upcast_ref(), app.bench.count.upcast_ref()] {
+        field.grab_focus();
+        assert!(app.typing());
+        assert_eq!(app.paste(), glib::Propagation::Stop);
+        wait_for("the pasted image", || app.draft().sources.len() == 1);
+        app.bench.start.clear.emit_clicked();
+        assert!(app.draft().sources.is_empty());
+    }
+    app.bench.prompt.grab_focus();
+    let clip = |parts: &[gdk::ContentProvider]| app.window.clipboard().set_content(Some(&gdk::ContentProvider::new_union(parts))).unwrap();
+    let (words, uris) = (|s: &str| gdk::ContentProvider::for_value(&s.to_value()), |s: String| gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(s)));
+    clip(&[gdk::ContentProvider::for_value(&gdk::Texture::from_filename(&small).unwrap().to_value()), words("a cell")]);
+    assert_eq!(app.paste(), glib::Propagation::Proceed, "text with a picture of it is text to a field");
+    app.set_draft(|r| r.prompt.clear());
+    clip(&[uris("https://example.com/\r\n".into()), words("https://example.com/")]);
+    assert_eq!(app.paste(), glib::Propagation::Stop);
+    wait_for("the link in the prompt", || app.draft().prompt == "https://example.com/" && app.draft().sources.is_empty());
+    app.set_draft(|r| r.prompt = "tulips in rain".into());
+
+    app.window.clipboard().set_texture(&gdk::Texture::from_filename(&small).unwrap());
+    settle(300);
     let at = |w: &gtk::Widget| {
         let b = w.compute_bounds(&app.window).unwrap();
         ((b.x() + b.width() / 2.0) as f64, (b.y() + b.height() / 2.0) as f64)
     };
     let (prompt, booth) = (at(app.bench.prompt.upcast_ref()), at(app.booth.upcast_ref()));
-    for field in [app.bench.prompt.upcast_ref::<gtk::Widget>(), app.bench.seed.upcast_ref(), app.bench.count.upcast_ref()] {
-        field.grab_focus();
-        assert!(app.typing());
-        assert_eq!(app.paste(), glib::Propagation::Proceed);
-    }
-    assert!(app.toast_text.label().contains("outside the text box") && app.draft().sources.is_empty());
     app.click_away(prompt.0, prompt.1);
     assert!(app.typing(), "clicking in the prompt must not leave it");
     app.click_away(booth.0, booth.1);
@@ -705,6 +720,43 @@ fn the_whole_window() {
     let drag = strip::drag_out(move || Some(small.clone()));
     let offered = drag.emit_by_name::<Option<gdk::ContentProvider>>("prepare", &[&0.0f64, &0.0f64]).unwrap().formats().union_serialize_mime_types();
     assert!(offered.contain_mime_type("text/uri-list"));
+
+    // Every slot fills in order, in every mode, and a picture taken out leaves its slot for the next one.
+    let sized = |w: i32| {
+        let path = home.join(format!("sized-{w}.png"));
+        picture(&path, w, 300);
+        path
+    };
+    let copy = |paths: &[PathBuf]| {
+        let list: String = paths.iter().map(|p| format!("{}\r\n", gio::File::for_path(p).uri())).collect();
+        clip(&[uris(list), words("the names")]);
+    };
+    let widths = || app.draft().sources.iter().map(|s| s.width).collect::<Vec<_>>();
+    let drafts = app.drafts.borrow().clone();
+    for mode in Mode::ALL {
+        app.open_mode(mode);
+        app.set_draft(|r| *r = Recipe::new(mode));
+        app.bench.draw_boxes.set_active(mode.has_boxes());
+        for n in 0..mode.pictures() {
+            copy(&[sized(300 + n as i32)]);
+            assert_eq!(app.paste(), glib::Propagation::Stop);
+            wait_for("the pasted image", || widths().len() == n + 1);
+        }
+        assert_eq!((app.mode(), widths()), (mode, (300..300 + mode.pictures() as u32).collect()));
+    }
+    app.open_mode(Mode::QwenEdit);
+    app.bench.pictures[0].clear.emit_clicked();
+    app.bench.pictures[3].clear.emit_clicked();
+    assert_eq!(widths(), [0, 301, 302, 0, 304, 305, 306, 307, 308, 309]);
+    assert!(app.bench.pictures[0].root.is_visible() && !app.bench.pictures[0].clear.is_visible() && app.bench.pictures[1].clear.is_visible());
+    copy(&[sized(400), sized(401), sized(402)]);
+    app.paste();
+    wait_for("both open slots", || widths() == [400, 301, 302, 401, 304, 305, 306, 307, 308, 309]);
+    app.bench.pictures[9].clear.emit_clicked();
+    app.bench.pictures[8].clear.emit_clicked();
+    assert_eq!(widths().len(), 8, "nothing is held open after the last picture");
+    app.drafts.replace(drafts);
+    app.open_mode(Mode::Krea);
 
     // Boxes: trace, JSON both ways, hidden boxes kept, canvas and list in step.
     app.take(Some(Dropped::Files(vec![big])), Use::Trace);
