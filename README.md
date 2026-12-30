@@ -117,7 +117,7 @@ Images are saved in `Pictures/bloom`, in a folder for each day. Every PNG holds 
 - **Vary** makes the picture again with a new seed. **Edit** and **Upscale** open it in those modes.
 - **Compare** slides between before and after.
 - Right-click an image for more, such as the same seed at other steps.
-- Drop a picture on the window to edit it, start from it, trace boxes over it or reuse its settings. Drag a result out to use it in another app.
+- Drop a picture on the window to edit it, start from it, trace boxes over it or reuse its settings. Pictures dragged or copied from a web page work too, and are fetched if the browser only gives their address. Drag a result out to use it in another app.
 
 ## Settings and resets
 
@@ -141,7 +141,7 @@ Pictures in the same folder that bloom didn't make are left alone.
 | Esc | Stop, and clear what is waiting |
 | Ctrl+1 to 6 | Krea 2, MOSS, Ideogram, Flux 2, Klein, Qwen |
 | Alt+1, 2, 3 | Create, Edit, Upscale |
-| Ctrl+V | Put a copied image, or several copied files, in the first empty slots |
+| Ctrl+V | Put a copied image, or several copied files, in the first empty slots. In a text or number field it pastes text as usual |
 | Left, Right, Delete | Browse images, move one to the trash |
 
 On the box canvas:

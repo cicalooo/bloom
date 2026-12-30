@@ -672,37 +672,25 @@ fn the_whole_window() {
     app.take(None, Use::Auto);
     assert!(app.toast_text.label().contains("Save that image first"));
 
-    // What Dolphin and a browser put on offer, and what bloom cannot use.
-    let offer = |mime: &str| drop::wanted(gdk::ContentFormats::new(&[mime]));
-    assert_eq!(offer("text/uri-list"), Some(gdk::FileList::static_type()));
-    assert_eq!(offer("image/png"), Some(gdk::Texture::static_type()));
-    assert_eq!(offer("text/plain"), None);
+    // What file managers and browsers put on offer, and plain text, which shows no drop choices.
+    let offer = |mime: &str| drop::holds_image(&gdk::ContentFormats::new(&[mime]));
+    assert!(["text/uri-list", "x-special/gnome-copied-files", "image/png", "image/anything", "text/x-moz-url"].into_iter().all(offer));
+    assert!(!offer("text/plain") && !offer("text/html"));
 
-    // A pasted picture fills a slot even from inside a text field. Text that was copied goes to the field.
+    // A paste is for the slots wherever the keyboard is, except in a text or number field.
     app.open_mode(Mode::Krea);
     app.set_draft(|r| r.sources.clear());
+    let clip = |parts: &[gdk::ContentProvider]| app.window.clipboard().set_content(Some(&gdk::ContentProvider::new_union(parts))).unwrap();
+    let raw = |mime: &str, bytes: Vec<u8>| gdk::ContentProvider::for_bytes(mime, &glib::Bytes::from_owned(bytes));
     app.window.clipboard().set_texture(&gdk::Texture::from_filename(&small).unwrap());
     settle(100);
     for field in [app.bench.prompt.upcast_ref::<gtk::Widget>(), app.bench.seed.upcast_ref(), app.bench.count.upcast_ref()] {
         field.grab_focus();
         assert!(app.typing());
-        assert_eq!(app.paste(), glib::Propagation::Stop);
-        wait_for("the pasted image", || app.draft().sources.len() == 1);
-        app.bench.start.clear.emit_clicked();
-        assert!(app.draft().sources.is_empty());
+        assert_eq!(app.paste(), glib::Propagation::Proceed);
     }
-    app.bench.prompt.grab_focus();
-    let clip = |parts: &[gdk::ContentProvider]| app.window.clipboard().set_content(Some(&gdk::ContentProvider::new_union(parts))).unwrap();
-    let (words, uris) = (|s: &str| gdk::ContentProvider::for_value(&s.to_value()), |s: String| gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(s)));
-    clip(&[gdk::ContentProvider::for_value(&gdk::Texture::from_filename(&small).unwrap().to_value()), words("a cell")]);
-    assert_eq!(app.paste(), glib::Propagation::Proceed, "text with a picture of it is text to a field");
-    app.set_draft(|r| r.prompt.clear());
-    clip(&[uris("https://example.com/\r\n".into()), words("https://example.com/")]);
-    assert_eq!(app.paste(), glib::Propagation::Stop);
-    wait_for("the link in the prompt", || app.draft().prompt == "https://example.com/" && app.draft().sources.is_empty());
-    app.set_draft(|r| r.prompt = "tulips in rain".into());
-
-    app.window.clipboard().set_texture(&gdk::Texture::from_filename(&small).unwrap());
+    settle(200);
+    assert!(app.toast_text.label().contains("outside the text box") && app.draft().sources.is_empty());
     settle(300);
     let at = |w: &gtk::Widget| {
         let b = w.compute_bounds(&app.window).unwrap();
@@ -716,7 +704,8 @@ fn the_whole_window() {
     assert_eq!(app.paste(), glib::Propagation::Stop);
     wait_for("the pasted image", || app.draft().sources.len() == 1);
     app.window.clipboard().set_text("words");
-    assert_eq!(app.paste(), glib::Propagation::Proceed);
+    app.paste();
+    wait_for("the answer", || app.toast_text.label().contains("no image to paste"));
     let drag = strip::drag_out(move || Some(small.clone()));
     let offered = drag.emit_by_name::<Option<gdk::ContentProvider>>("prepare", &[&0.0f64, &0.0f64]).unwrap().formats().union_serialize_mime_types();
     assert!(offered.contain_mime_type("text/uri-list"));
@@ -728,8 +717,8 @@ fn the_whole_window() {
         path
     };
     let copy = |paths: &[PathBuf]| {
-        let list: String = paths.iter().map(|p| format!("{}\r\n", gio::File::for_path(p).uri())).collect();
-        clip(&[uris(list), words("the names")]);
+        let list: String = paths.iter().map(|p| format!("\n{}", gio::File::for_path(p).uri())).collect();
+        clip(&[raw("x-special/gnome-copied-files", format!("copy{list}").into()), raw("text/plain;charset=utf-8", "the names".into())]);
     };
     let widths = || app.draft().sources.iter().map(|s| s.width).collect::<Vec<_>>();
     let drafts = app.drafts.borrow().clone();

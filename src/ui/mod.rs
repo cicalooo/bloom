@@ -17,7 +17,7 @@ use crate::styles::{self, CONVERSIONS, STYLES};
 use crate::{hf, png_meta, worker};
 use bench::{AREAS, Bench, SAMPLERS, SCHEDULERS, SHAPES, Slot, UPSCALES};
 use canvas::Canvas;
-use drop::Dropped;
+use drop::{Dropped, Offer};
 use flower::Flower;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -1031,7 +1031,14 @@ impl App {
             (Use::Auto, Task::Create) => Use::Start,
             (how, _) => how,
         };
-        let load = self.engine.rt.spawn_blocking(move || drop::ingest(&what));
+        let http = self.engine.http.clone();
+        if matches!(what, Dropped::Link(_)) {
+            self.toast("Fetching that image");
+        }
+        let load = self.engine.rt.spawn(async move {
+            let what = if let Dropped::Link(url) = &what { Dropped::Image(drop::fetch(&http, url).await?) } else { what };
+            tokio::task::spawn_blocking(move || drop::ingest(&what)).await?
+        });
         glib::spawn_future_local(glib::clone!(#[strong(rename_to = app)] self, async move {
             match load.await {
                 Ok(Ok(source)) => {
@@ -1659,7 +1666,7 @@ impl App {
         // The choices appear only while something is being dragged over the window.
         let over = gtk::DropControllerMotion::new();
         over.connect_contains_pointer_notify(glib::clone!(#[strong(rename_to = app)] self, move |c| {
-            let useful = c.drop().is_some_and(|d| drop::wanted(d.formats()).is_some());
+            let useful = c.drop().is_some_and(|d| drop::holds_image(&d.formats()));
             app.zones.set_visible(c.contains_pointer() && useful);
         }));
         self.window.add_controller(over);
@@ -1667,12 +1674,17 @@ impl App {
 
     fn wire_keys(self: &Rc<Self>, gtk_app: &gtk::Application) {
         gtk_app.set_accels_for_action("win.generate", &["<Ctrl>Return", "<Ctrl>KP_Enter"]);
-        let paste = gtk::EventControllerKey::new();
+        // A shortcut rather than a key, so it also works with Caps Lock on or a layout that has no V.
+        let paste = gtk::ShortcutController::new();
         paste.set_propagation_phase(gtk::PropagationPhase::Capture);
-        paste.connect_key_pressed(glib::clone!(#[strong(rename_to = app)] self, move |_, key, _, mods| {
+        let app = self.clone();
+        paste.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string("<Control>v|<Shift>Insert|Paste"), Some(gtk::CallbackAction::new(move |_, _| app.paste()))));
+        self.window.add_controller(paste);
+        let digits = gtk::EventControllerKey::new();
+        digits.set_propagation_phase(gtk::PropagationPhase::Capture);
+        digits.connect_key_pressed(glib::clone!(#[strong(rename_to = app)] self, move |_, key, _, mods| {
             let digit = key.to_unicode().and_then(|c| c.to_digit(10)).and_then(|d| (d as usize).checked_sub(1));
             match key {
-                gdk::Key::v if mods.contains(gdk::ModifierType::CONTROL_MASK) => return app.paste(),
                 _ if mods.contains(gdk::ModifierType::CONTROL_MASK) => {
                     let Some(model) = digit.and_then(|n| Model::ALL.get(n)) else { return glib::Propagation::Proceed };
                     app.open_model(*model);
@@ -1686,7 +1698,7 @@ impl App {
             }
             glib::Propagation::Stop
         }));
-        self.window.add_controller(paste);
+        self.window.add_controller(digits);
         // Clicking anywhere else leaves a text field, so the next Ctrl+V is for images.
         let away = gtk::GestureClick::new();
         away.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1731,24 +1743,20 @@ impl App {
         }
     }
 
-    /// Pastes an image or copied files into the first empty slot. With a field in use, text that was copied goes there.
+    /// Pastes an image into the first empty slot, however it was copied. A field with the keyboard keeps its own paste.
     fn paste(self: &Rc<Self>) -> glib::Propagation {
         let clip = self.window.clipboard();
-        let Some(kind) = drop::wanted(clip.formats()) else {
-            return glib::Propagation::Proceed;
-        };
-        let has_text = clip.formats().union_deserialize_types().contains_type(glib::Type::STRING);
-        let field = gtk::prelude::GtkWindowExt::focus(&self.window).filter(|_| self.typing() && has_text);
-        // Office apps offer a picture of the text they copy. File managers offer the names of the files, which nobody wants here.
-        if field.is_some() && kind == gdk::Texture::static_type() {
+        if self.typing() {
+            if drop::holds_image(&clip.formats()) && !clip.formats().union_deserialize_types().contains_type(glib::Type::STRING) {
+                self.toast("Click outside the text box, then paste to use that image");
+            }
             return glib::Propagation::Proceed;
         }
         let how = if self.mode.get().task() == Task::Create { Use::Start } else { Use::Auto };
-        clip.read_value_async(kind, glib::Priority::DEFAULT, gio::Cancellable::NONE, glib::clone!(#[strong(rename_to = app)] self, move |v| {
-            match (v.ok().as_ref().and_then(drop::read), field) {
-                // A copied web link looks like a list of files too.
-                (None, Some(field)) => drop(field.activate_action("clipboard.paste", None)),
-                (what, _) => app.take(what, how),
+        glib::spawn_future_local(glib::clone!(#[strong(rename_to = app)] self, async move {
+            match Offer::Copied(clip).read().await {
+                None => app.toast("There is no image to paste"),
+                what => app.take(what, how),
             }
         }));
         glib::Propagation::Stop

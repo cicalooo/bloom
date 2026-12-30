@@ -216,10 +216,11 @@ fn file_choice(about: &str) -> gtk::DropDown {
     let text = gtk::PropertyExpression::new(gtk::StringObject::static_type(), gtk::Expression::NONE, "string");
     gtk::DropDown::builder()
         .hexpand(true)
-        .factory(&shorten)
         .expression(text)
         .enable_search(true)
         .search_match_mode(gtk::StringFilterMatchMode::Substring)
+        // After the expression, which brings its own rows that never shorten a name.
+        .factory(&shorten)
         .tooltip_text(about)
         .build()
 }
