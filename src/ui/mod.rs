@@ -543,7 +543,16 @@ impl App {
             |t| format!("Added after your prompt: {t}"),
         )));
         b.choose_steps(r.speed());
-        b.steps_note.set_label(r.speed().map_or("Your own settings", |n| speeds(r.mode)[n].about));
+        let bypassed = r.speed_lora.is_some() && r.turbo_lora().is_none();
+        b.steps_note.set_label(r.speed().map_or("Your own settings", |n| if bypassed { "Runs on the Turbo in your own model" } else { speeds(r.mode)[n].about }));
+        b.own_turbo.set_visible(r.speed_lora.is_some());
+        b.own_turbo.set_sensitive(r.hand_picked());
+        b.own_turbo.set_active(bypassed);
+        b.own_turbo.set_tooltip_text(Some(if r.hand_picked() {
+            "Leaves out the Turbo LoRA these steps add. Turn it on when your model already has one merged in"
+        } else {
+            "For a model of your own that has Turbo merged in. The one chosen now needs the Turbo LoRA"
+        }));
         b.size.set_label(&format!("{} × {}", r.width, r.height));
         let near = |all: &[(&str, f64)], v: f64| {
             let off = |x: f64| (x / v).ln().abs();
@@ -1437,6 +1446,7 @@ impl App {
                 app.edit(|r| r.model = m);
             }
         });
+        on!(b.own_turbo, connect_toggled, |app, c| app.edit(|r| r.own_turbo = c.is_active()));
         // The first entry is the mode's own file, kept as "no choice" so it follows what is on disk.
         on!(b.text_encoder, connect_selected_item_notify, |app, d| app.edit(|r| r.text_encoder = picked(d).filter(|_| d.selected() > 0)));
         on!(b.vae, connect_selected_item_notify, |app, d| app.edit(|r| r.vae = picked(d).filter(|_| d.selected() > 0)));

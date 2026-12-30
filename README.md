@@ -177,6 +177,8 @@ Symlinks work. To use a folder you already have, such as another ComfyUI's `mode
 
 New files show up within a few seconds. bloom works out which model a file belongs to and offers it only there. A base model you pick yourself stays when you change the number of steps.
 
+Some step counts add a Turbo LoRA to the model. If the model you picked already has Turbo merged in, turn on **Turbo bypass** under it, so it isn't applied twice.
+
 ## Update and remove
 
 To update, close bloom, then run this in its folder:

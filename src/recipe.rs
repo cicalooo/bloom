@@ -436,6 +436,8 @@ pub struct Recipe {
     pub text_encoder: Option<String>,
     pub vae: Option<String>,
     pub speed_lora: Option<String>,
+    /// A model picked by hand has its own Turbo merged in, so `speed_lora` is left out.
+    pub own_turbo: bool,
     pub loras: Vec<LoraUse>,
     /// A name from `styles`. Empty for none.
     pub style: String,
@@ -480,6 +482,7 @@ impl Recipe {
             text_encoder: None,
             vae: None,
             speed_lora: None,
+            own_turbo: false,
             loras: vec![],
             style: String::new(),
             convert: String::new(),
@@ -503,11 +506,21 @@ impl Recipe {
         self.scheduler = "simple".into();
         self.skip_layer = s.skip_layer;
         // bloom's own models follow the steps, since each is made for some of them. One picked by hand stays.
-        let file = self.model.rsplit('/').next().unwrap_or_default();
-        if file.is_empty() || speeds(self.mode).iter().any(|k| k.model == file) {
+        if !self.hand_picked() {
             self.model = s.model.into();
         }
         self.speed_lora = s.lora.map(Into::into);
+    }
+
+    /// Whether the base model is one bloom does not bring itself.
+    pub fn hand_picked(&self) -> bool {
+        let file = self.model.rsplit('/').next().unwrap_or_default();
+        !file.is_empty() && speeds(self.mode).iter().all(|k| k.model != file)
+    }
+
+    /// The few-step LoRA to load. bloom's own models always need it; one picked by hand can have it merged in.
+    pub fn turbo_lora(&self) -> Option<&str> {
+        self.speed_lora.as_deref().filter(|_| !(self.own_turbo && self.hand_picked()))
     }
 
     /// The bench flower this recipe came from, if it was not hand-tuned away from it.

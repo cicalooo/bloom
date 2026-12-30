@@ -146,7 +146,7 @@ impl Library {
         };
         let text_encoder = part(Folder::TextEncoders, &r.text_encoder);
         let vae = part(Folder::Vae, &r.vae);
-        let speed_lora = r.speed_lora.as_ref().map(|n| get(Folder::Loras, n));
+        let speed_lora = r.turbo_lora().map(|n| get(Folder::Loras, n));
         for l in r.loras.iter().filter(|l| l.on) {
             get(Folder::Loras, &l.name);
         }
@@ -398,6 +398,24 @@ mod tests {
         let r = Recipe { vae: Some("gone.safetensors".into()), ..Recipe::new(Mode::Moss) };
         let missing = lib.resolve(&r).unwrap_err();
         assert!(missing.contains(&"gone.safetensors".to_owned()) && !missing.iter().any(|m| m.contains("qwen")), "{missing:?}");
+    }
+
+    #[test]
+    fn a_picked_model_with_its_own_turbo_leaves_out_the_turbo_lora() {
+        for mode in Mode::ALL {
+            for s in crate::recipe::speeds(mode) {
+                let Some(lora) = s.lora else { continue };
+                let needs = |r: &Recipe| Library::default().resolve(r).unwrap_err().iter().any(|m| m == lora);
+                let mut r = Recipe { own_turbo: true, ..Recipe::new(mode) };
+                r.set_speed(s);
+                assert!(needs(&r), "{mode:?} {}: bloom's own model cannot do without it", s.steps);
+                r.model = "Mine/tune.safetensors".into();
+                assert!(!needs(&r), "{mode:?} {}", s.steps);
+                assert_eq!((r.speed().is_some(), r.sigmas()), (true, s.sigmas), "the steps stay as they were");
+                r.own_turbo = false;
+                assert!(needs(&r));
+            }
+        }
     }
 
     #[test]

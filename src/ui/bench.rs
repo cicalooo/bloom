@@ -139,6 +139,7 @@ pub struct Bench {
     pub keep_seed: gtk::ToggleButton,
     pub count: gtk::SpinButton,
     pub model: gtk::DropDown,
+    pub own_turbo: gtk::CheckButton,
     pub text_encoder: gtk::DropDown,
     pub vae: gtk::DropDown,
     pub step_count: gtk::SpinButton,
@@ -384,11 +385,13 @@ impl Bench {
         let text_encoder = file_choice("CLIP, the text encoder");
         let vae = file_choice("VAE");
         let files = grid();
+        let own_turbo = gtk::CheckButton::with_label("Turbo bypass");
         line(&files, 0, "Model", &model);
-        line(&files, 1, "CLIP", &text_encoder);
-        line(&files, 2, "VAE", &vae);
-        for (at, folder) in [Folder::Models, Folder::TextEncoders, Folder::Vae].into_iter().enumerate() {
-            files.attach(&open_folder(folder), 2, at as i32, 1, 1);
+        files.attach(&own_turbo, 1, 1, 1, 1);
+        line(&files, 2, "CLIP", &text_encoder);
+        line(&files, 3, "VAE", &vae);
+        for (at, folder) in [(0, Folder::Models), (2, Folder::TextEncoders), (3, Folder::Vae)] {
+            files.attach(&open_folder(folder), 2, at, 1, 1);
         }
         body.append(&files);
 
@@ -469,7 +472,7 @@ impl Bench {
             upscale_part, upscale_to, upscale_strength, upscale_note, steps_part, size_part, snapback, tuning: g,
             edit_part, pictures, hold_still, transparent, old_print, extend, extend_note, adapters, adapter_note, prompt, buffers, prompt_hint, negative, style_row, style, hold_row, hold,
             boxes_part, draw_boxes, boxes_menu, boxes, start_part, start, change, steps, steps_note, shape, area, flip,
-            match_source, size, loras, add_lora, seed, keep_seed, count, model, text_encoder, vae, step_count, cfg, sampler, scheduler,
+            match_source, size, loras, add_lora, seed, keep_seed, count, model, own_turbo, text_encoder, vae, step_count, cfg, sampler, scheduler,
             edit_more, hold_a, grounding, place, place_a, generate, generate_label, flower, stop, status, progress,
         }
     }

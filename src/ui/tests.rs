@@ -624,6 +624,15 @@ fn the_whole_window() {
     let r = app.draft();
     assert_eq!((r.vae.as_deref(), r.model.as_str(), r.steps), (Some("mine.safetensors"), "mine_too/krea_tune.safetensors", 2));
     assert_eq!((app.lib.borrow().resolve(&r).unwrap().vae.as_str(), app.next()), ("mine.safetensors", Next::Generate));
+    // A model with its own Turbo can leave bloom's out. bloom's own models cannot.
+    let (bypass, loads) = (&app.bench.own_turbo, || app.lib.borrow().resolve(&app.draft()).unwrap().speed_lora.is_some());
+    assert!(bypass.is_visible() && bypass.is_sensitive() && !bypass.is_active() && loads());
+    bypass.set_active(true);
+    assert!(!loads() && app.draft().speed() == Some(0) && app.bench.steps_note.label().contains("your own model"));
+    pick(&app.bench.model, "krea2_turbo_int8_convrot.safetensors");
+    assert!(loads() && !bypass.is_sensitive() && !bypass.is_active());
+    app.set_draft(|r| r.set_speed(&speeds(Mode::Krea)[2]));
+    assert!(!bypass.is_visible(), "no LoRA to leave out");
     app.bench.vae.set_selected(0);
     assert_eq!(app.draft().vae, None);
     app.set_draft(|r| *r = Recipe { prompt: r.prompt.clone(), loras: r.loras.clone(), ..Recipe::new(Mode::Krea) });
