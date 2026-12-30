@@ -99,8 +99,11 @@ impl Library {
         self.entries.iter().find(|e| e.folder == folder && (e.name == file_name || e.file_name() == file_name))
     }
 
-    pub fn models(&self, mode: Mode) -> impl Iterator<Item = &Entry> {
-        self.entries.iter().filter(move |e| e.folder == Folder::Models && e.family == Some(mode.model()))
+    /// Every file in a folder. Nothing is held back, since a guess about what fits can be wrong; those that fit go first.
+    pub fn files(&self, folder: Folder, model: Model) -> Vec<&Entry> {
+        let mut all: Vec<&Entry> = self.entries.iter().filter(|e| e.folder == folder).collect();
+        all.sort_by_key(|e| e.family != Some(model));
+        all
     }
 
     /// The text encoder or VAE a model uses unless told otherwise. Any precision of the right encoder
@@ -114,19 +117,11 @@ impl Library {
         self.find(folder, wanted).or_else(other).map_or_else(|| wanted.to_owned(), |e| e.name.clone())
     }
 
-    /// The default first, then everything else in that folder except what only other models can use.
+    /// The default first, then everything else in that folder.
     pub fn choices(&self, folder: Folder, model: Model) -> Vec<String> {
         let own = self.default_file(folder, model);
-        // Krea 2 and Qwen each read their own kind of VAE. The others share one, so theirs can stand in for each other.
-        let kind = |m: Model| Some(m).filter(|m| matches!(m, Model::Krea | Model::Qwen));
-        let foreign = |m: &Model| folder == Folder::TextEncoders || kind(*m) != kind(model);
-        let not: Vec<String> = Model::ALL.into_iter().filter(|m| *m != model && foreign(m)).map(|m| self.default_file(folder, m)).collect();
-        let rest = self.entries.iter().filter(|e| e.folder == folder && e.name != own && !not.contains(&e.name)).map(|e| e.name.clone());
+        let rest = self.entries.iter().filter(|e| e.folder == folder && e.name != own).map(|e| e.name.clone());
         std::iter::once(own.clone()).chain(rest).collect()
-    }
-
-    pub fn style_loras(&self) -> impl Iterator<Item = &Entry> {
-        self.entries.iter().filter(|e| e.folder == Folder::Loras && e.role == LoraRole::Style)
     }
 
     /// The files a recipe needs, or the names of those that are missing.
@@ -351,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn speed_and_edit_loras_stay_out_of_the_style_list() {
+    fn speed_and_edit_loras_are_told_apart_from_styles() {
         assert_eq!(role("krea2_turbo_4step_rank_64_lora_comfyui.safetensors"), LoraRole::Speed);
         assert_eq!(role("opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors"), LoraRole::Speed);
         assert_eq!(role("Krea2/krea2_identity_edit_v1_2_r64.safetensors"), LoraRole::Edit);
@@ -389,12 +384,11 @@ mod tests {
         assert_ne!(before, snapshot(roots));
         let lib = Library::scan(roots);
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(lib.choices(Folder::Vae, Model::Moss), ["flux2-vae_small.safetensors", "mine.safetensors"]);
-        assert_eq!(lib.choices(Folder::Vae, Model::Flux2), ["flux2-vae.safetensors", "flux2-vae_small.safetensors", "mine.safetensors"]);
-        assert_eq!(lib.choices(Folder::Vae, Model::Krea), ["qwen_image_vae.safetensors", "mine.safetensors"]);
-        assert_eq!(lib.choices(Folder::Vae, Model::Qwen), [Model::Qwen.vae(), "mine.safetensors"]);
+        assert_eq!(lib.choices(Folder::Vae, Model::Moss), ["flux2-vae_small.safetensors", "mine.safetensors", "qwen_image_vae.safetensors"]);
+        assert_eq!(lib.choices(Folder::Vae, Model::Flux2), ["flux2-vae.safetensors", "flux2-vae_small.safetensors", "mine.safetensors", "qwen_image_vae.safetensors"]);
+        assert_eq!(lib.choices(Folder::Vae, Model::Krea), ["qwen_image_vae.safetensors", "flux2-vae_small.safetensors", "mine.safetensors"]);
         assert_eq!(lib.default_file(Folder::TextEncoders, Model::Moss), "qwen3.5_9b_fp8.safetensors");
-        assert_eq!(lib.choices(Folder::TextEncoders, Model::Klein), ["qwen_3_8b_fp8mixed.safetensors"]);
+        assert_eq!(lib.choices(Folder::TextEncoders, Model::Klein), ["qwen_3_8b_fp8mixed.safetensors", "qwen3.5_9b_fp8.safetensors"]);
         let r = Recipe { vae: Some("gone.safetensors".into()), ..Recipe::new(Mode::Moss) };
         let missing = lib.resolve(&r).unwrap_err();
         assert!(missing.contains(&"gone.safetensors".to_owned()) && !missing.iter().any(|m| m.contains("qwen")), "{missing:?}");
@@ -439,6 +433,8 @@ mod tests {
         let files = lib.resolve(&r).unwrap();
         assert_eq!(files.edit_lora.as_deref(), Some("Krea2/krea2_identity_edit_v1_2_r64.safetensors"));
         assert_eq!(files.text_encoder, "qwen3vl_4b_fp8_scaled.safetensors");
-        assert_eq!(lib.models(Mode::Krea).count(), 1);
+        for model in Model::ALL {
+            assert_eq!(lib.files(Folder::Models, model).len(), 1, "every model lists every file");
+        }
     }
 }

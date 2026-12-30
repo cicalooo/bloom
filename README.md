@@ -175,7 +175,7 @@ Drop a `.safetensors` file anywhere in bloom, or copy it into the right folder i
 
 Symlinks work. To use a folder you already have, such as another ComfyUI's `models` folder, add it on the Models page and nothing is copied.
 
-New files show up within a few seconds. bloom works out which model a file belongs to and offers it only there. A base model you pick yourself stays when you change the number of steps.
+New files show up within a few seconds. Every list shows all your files, with the ones that fit the open model first. Type in a list to narrow it down by file name. A base model you pick yourself stays when you change the number of steps.
 
 Some step counts add a Turbo LoRA to the model. If the model you picked already has Turbo merged in, turn on **Turbo bypass** under it, so it isn't applied twice.
 

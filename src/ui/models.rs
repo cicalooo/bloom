@@ -370,8 +370,7 @@ fn use_of(e: &Entry) -> &'static str {
         (Folder::Loras, LoraRole::Speed, _) => "Step adapter",
         (Folder::Loras, LoraRole::Edit, _) => "Task adapter",
         (_, _, Some(model)) => model.title(),
-        (Folder::Loras, _, None) => "May not fit",
-        (_, _, None) => "Not for bloom",
+        (_, _, None) => "May not fit",
     }
 }
 

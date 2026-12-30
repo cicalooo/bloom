@@ -199,7 +199,7 @@ fn choices(items: &[&str]) -> gtk::DropDown {
     gtk::DropDown::builder().model(&gtk::StringList::new(items)).hexpand(true).build()
 }
 
-/// A list of model files, shown without their extension.
+/// A list of model files, shown without their extension. Typing in it narrows it by file name.
 fn file_choice(about: &str) -> gtk::DropDown {
     let shorten = gtk::SignalListItemFactory::new();
     shorten.connect_setup(|_, i| {
@@ -213,7 +213,15 @@ fn file_choice(about: &str) -> gtk::DropDown {
         label.set_label(text.trim_end_matches(".safetensors"));
         label.set_tooltip_text(Some(&text));
     });
-    gtk::DropDown::builder().hexpand(true).factory(&shorten).tooltip_text(about).build()
+    let text = gtk::PropertyExpression::new(gtk::StringObject::static_type(), gtk::Expression::NONE, "string");
+    gtk::DropDown::builder()
+        .hexpand(true)
+        .factory(&shorten)
+        .expression(text)
+        .enable_search(true)
+        .search_match_mode(gtk::StringFilterMatchMode::Substring)
+        .tooltip_text(about)
+        .build()
 }
 
 /// Opens one of bloom's model folders in the file manager.

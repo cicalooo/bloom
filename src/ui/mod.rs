@@ -1192,7 +1192,7 @@ impl App {
             }
             d.set_selected(at as u32);
         };
-        set(&self.bench.model, lib.models(r.mode).map(|e| e.name.clone()).collect(), &r.model);
+        set(&self.bench.model, lib.files(Folder::Models, r.mode.model()).iter().map(|e| e.name.clone()).collect(), &r.model);
         for (d, folder, chosen) in [(&self.bench.text_encoder, Folder::TextEncoders, &r.text_encoder), (&self.bench.vae, Folder::Vae, &r.vae)] {
             let names = lib.choices(folder, r.mode.model());
             let now = chosen.clone().unwrap_or_else(|| names[0].clone());
@@ -1241,18 +1241,24 @@ impl App {
         }
     }
 
-    /// The LoRAs that fit this mode, then any bloom can't place.
+    /// Every LoRA not on the bench yet, those that fit first, with a word on the ones that need care.
     fn fill_lora_menu(self: &Rc<Self>, list: &gtk::ListBox) {
         list.remove_all();
-        let (ours, lib) = (Some(self.mode.get().model()), self.lib.borrow());
-        let used: Vec<String> = self.draft().loras.into_iter().map(|l| l.name).collect();
-        let of = |m: Option<Model>| lib.style_loras().filter(move |e| e.family == m);
-        for e in of(ours).chain(of(None)).filter(|e| !used.contains(&e.name)) {
+        let (r, lib) = (self.draft(), self.lib.borrow());
+        let ours = r.mode.model();
+        for e in lib.files(Folder::Loras, ours).into_iter().filter(|e| r.loras.iter().all(|l| l.name != e.name)) {
             let label = gtk::Label::builder().label(e.title()).xalign(0.0).build();
             let row = gtk::Box::builder().orientation(gtk::Orientation::Vertical).margin_top(4).margin_bottom(4).build();
             row.append(&label);
-            if e.family.is_none() {
-                row.append(&gtk::Label::builder().label("May not fit this model").xalign(0.0).css_classes(["note"]).build());
+            let loaded = [r.turbo_lora(), r.task_lora()].into_iter().flatten().any(|own| e.file_name().starts_with(own));
+            let note = match e.family {
+                _ if loaded => "Already in use here, adding it doubles it".to_owned(),
+                Some(m) if m == ours => String::new(),
+                Some(m) => format!("Made for {}", m.title()),
+                None => "May not fit this model".into(),
+            };
+            if !note.is_empty() {
+                row.append(&gtk::Label::builder().label(note).xalign(0.0).css_classes(["note"]).build());
             }
             let item = gtk::ListBoxRow::builder().child(&row).name(&e.name).build();
             list.append(&item);
@@ -1502,7 +1508,7 @@ impl App {
 
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
         let search = gtk::SearchEntry::builder().placeholder_text("Find a LoRA").build();
-        list.set_placeholder(Some(&gtk::Label::builder().label("No LoRAs for this model yet. Get some from Models, or drop a file here").wrap(true).max_width_chars(30).css_classes(["note"]).build()));
+        list.set_placeholder(Some(&gtk::Label::builder().label("No LoRAs found. Get some from Models, or drop a file here").wrap(true).max_width_chars(30).css_classes(["note"]).build()));
         list.set_filter_func(glib::clone!(#[weak] search, #[upgrade_or] true, move |row| row.widget_name().to_lowercase().contains(&search.text().to_lowercase())));
         search.connect_search_changed(glib::clone!(#[weak] list, move |_| list.invalidate_filter()));
         let scroll = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(320).min_content_width(300).build();

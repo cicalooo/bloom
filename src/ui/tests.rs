@@ -597,10 +597,12 @@ fn the_whole_window() {
     let lora = home.join("my_style.safetensors");
     safetensors(&lora, "diffusion_model.blocks.0.attn.gate.lora_down.weight");
     app.take(Some(Dropped::Files(vec![lora])), Use::Auto);
-    wait_for("the LoRA is in the library", || app.lib.borrow().style_loras().count() == 1);
+    wait_for("the LoRA is in the library", || app.lib.borrow().find(Folder::Loras, "my_style.safetensors").is_some());
     let list = gtk::ListBox::new();
     app.fill_lora_menu(&list);
     assert_eq!(list.row_at_index(0).unwrap().widget_name(), "my_style.safetensors");
+    let count = |folder| app.lib.borrow().entries.iter().filter(|e| e.folder == folder).count();
+    assert_eq!(list.observe_children().n_items() as usize, count(Folder::Loras), "a LoRA is missing from the list");
     app.set_draft(|r| r.loras.push(LoraUse { name: "my_style.safetensors".into(), strength: 0.8, on: true }));
     assert_eq!(app.next(), Next::Generate);
 
@@ -618,6 +620,18 @@ fn the_whole_window() {
         let at = (0..m.n_items()).find(|n| m.string(*n).unwrap() == name).unwrap_or_else(|| panic!("{name} is not listed"));
         d.set_selected(at);
     };
+    // Every model is listed whatever it was made for, and typing narrows the list by file name.
+    let (mut found, mut entry) = (None, None);
+    every(app.bench.model.upcast_ref(), &mut |w| {
+        found = found.take().or_else(|| w.downcast_ref::<gtk::ListView>().cloned());
+        entry = entry.take().or_else(|| w.downcast_ref::<gtk::SearchEntry>().cloned());
+    });
+    let (found, entry) = (found.unwrap().model().unwrap(), entry.expect("a search box in the model list"));
+    assert_eq!(found.n_items() as usize, count(Folder::Models));
+    entry.set_text("TUNE");
+    wait_for("the list to narrow", || found.n_items() == 1);
+    entry.set_text("");
+    wait_for("the whole list again", || found.n_items() as usize == count(Folder::Models));
     pick(&app.bench.vae, "mine.safetensors");
     pick(&app.bench.model, "mine_too/krea_tune.safetensors");
     app.bench.steps.first_child().and_downcast::<gtk::ToggleButton>().unwrap().emit_clicked();
