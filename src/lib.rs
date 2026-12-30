@@ -1,9 +1,11 @@
 pub mod catalogue;
 pub mod engine;
 pub mod graph;
+pub mod grid;
 pub mod hf;
 pub mod layout;
 pub mod library;
+pub mod mask;
 pub mod paths;
 pub mod png_meta;
 pub mod recipe;

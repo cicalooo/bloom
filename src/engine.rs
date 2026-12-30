@@ -75,6 +75,14 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(settings: Settings) -> (Arc<Engine>, Receiver<Event>) {
+        let (engine, rx) = Engine::idle(settings);
+        let worker = engine.clone();
+        engine.rt.spawn(async move { worker.work().await });
+        (engine, rx)
+    }
+
+    /// Everything but the worker that takes jobs from the queue.
+    fn idle(settings: Settings) -> (Arc<Engine>, Receiver<Event>) {
         let (events, rx) = async_channel::unbounded();
         let engine = Arc::new(Engine {
             rt: tokio::runtime::Runtime::new().expect("tokio runtime"),
@@ -90,8 +98,6 @@ impl Engine {
             slots: Arc::new(Semaphore::new(2)),
             library: Arc::default(),
         });
-        let worker = engine.clone();
-        engine.rt.spawn(async move { worker.work().await });
         (engine, rx)
     }
 
@@ -108,6 +114,26 @@ impl Engine {
 
     pub fn waiting(&self) -> usize {
         self.queue.lock().unwrap().len()
+    }
+
+    /// The jobs still waiting, in the order they will run.
+    pub fn queued(&self) -> Vec<(u64, Recipe)> {
+        self.queue.lock().unwrap().iter().map(|j| (j.id, j.recipe.clone())).collect()
+    }
+
+    /// Takes a waiting job out, unless it has started by now.
+    pub fn unqueue(&self, id: u64) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        let at = queue.iter().position(|j| j.id == id);
+        at.and_then(|n| queue.remove(n)).is_some()
+    }
+
+    /// Moves a waiting job one place, towards the front or the back.
+    pub fn move_job(&self, id: u64, sooner: bool) {
+        let mut queue = self.queue.lock().unwrap();
+        let Some(at) = queue.iter().position(|j| j.id == id) else { return };
+        let to = if sooner { at.saturating_sub(1) } else { (at + 1).min(queue.len() - 1) };
+        queue.swap(at, to);
     }
 
     /// Stops the running image and drops everything behind it.
@@ -187,16 +213,18 @@ impl Engine {
                 bytes = tokio::task::spawn_blocking(move || layout.marked(&path, size)).await??;
                 name = format!("marked-{name}");
             }
-            let form = reqwest::multipart::Form::new()
-                .part("image", reqwest::multipart::Part::bytes(bytes).file_name(name))
-                .text("overwrite", "true");
-            let v: Value = self.http.post(format!("{base}/upload/image")).multipart(form).send().await?.error_for_status()?.json().await?;
-            images.push(v["name"].as_str().context("ComfyUI did not accept the image")?.to_owned());
+            images.push(self.upload(&base, name, bytes).await?);
+        }
+        let mut files = files.clone();
+        if let Some(s) = r.source(0).filter(|_| r.protects()) {
+            let (path, edit, size) = (s.path.clone(), r.edit.clone(), (r.width, r.height));
+            let original = tokio::task::spawn_blocking(move || crate::mask::keep(&path, &edit.protect, edit.protect_rest, size)).await??;
+            files.keep = Some(self.upload(&base, "bloom-keep.png".into(), original).await?);
         }
 
         let client = gtk::glib::uuid_string_random();
         let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws?clientId={client}")).await?;
-        let sent = self.post("prompt", json!({ "prompt": graph::build(r, files, &images), "client_id": client.as_str() })).await?;
+        let sent = self.post("prompt", json!({ "prompt": graph::build(r, &files, &images), "client_id": client.as_str() })).await?;
         let ok = sent.status().is_success();
         let answer: Value = sent.json().await?;
         if !ok {
@@ -236,6 +264,13 @@ impl Engine {
         Err(anyhow!("ComfyUI stopped in the middle of the job"))
     }
 
+    /// Sends ComfyUI a picture and returns the name it keeps it under.
+    async fn upload(&self, base: &str, name: String, bytes: Vec<u8>) -> Result<String> {
+        let form = reqwest::multipart::Form::new().part("image", reqwest::multipart::Part::bytes(bytes).file_name(name)).text("overwrite", "true");
+        let v: Value = self.http.post(format!("{base}/upload/image")).multipart(form).send().await?.error_for_status()?.json().await?;
+        Ok(v["name"].as_str().context("ComfyUI did not accept the image")?.to_owned())
+    }
+
     /// Every mode shares one ComfyUI. It restarts only if it died or its start-up settings changed.
     async fn ensure_running(&self, running: &mut Option<Running>, s: &Settings) -> Result<()> {
         if let Some(r) = running
@@ -264,14 +299,8 @@ impl Engine {
         url.query_pairs_mut().extend_pairs(["filename", "subfolder", "type"].map(|k| (k, field(k))));
         let png = self.http.get(url).send().await?.error_for_status().context("ComfyUI finished but kept no image")?.bytes().await?;
         let png = png_meta::embed(&png, r)?;
-        let now = gtk::glib::DateTime::now_local()?;
-        let dir = s.outputs.join(now.format("%Y-%m-%d")?.as_str());
-        let stem = format!("{}-{}", now.format("%H-%M-%S")?, r.seed);
-        let path = (0..)
-            .map(|n| dir.join(if n == 0 { format!("{stem}.png") } else { format!("{stem}-{n}.png") }))
-            .find(|p| !p.exists())
-            .unwrap();
-        paths::write_atomic(&path, &png).with_context(|| format!("The image could not be saved in {}", dir.display()))?;
+        let path = paths::new_image(&s.outputs, &r.seed.to_string())?;
+        paths::write_atomic(&path, &png).with_context(|| format!("The image could not be saved in {}", s.outputs.display()))?;
         Ok(path)
     }
 
@@ -389,6 +418,23 @@ mod tests {
     }
 
     #[test]
+    fn waiting_jobs_can_be_moved_and_removed() {
+        // Built by hand, so no worker takes jobs out meanwhile.
+        let (engine, _events) = Engine::idle(Settings::default());
+        let ids: Vec<u64> = (0..3).map(|seed| engine.enqueue(Recipe { seed, ..Recipe::default() })).collect();
+        let seeds = || engine.queued().iter().map(|(_, r)| r.seed).collect::<Vec<_>>();
+        engine.move_job(ids[2], true);
+        assert_eq!(seeds(), [0, 2, 1]);
+        engine.move_job(ids[0], true);
+        engine.move_job(ids[1], false);
+        assert_eq!(seeds(), [0, 2, 1], "the ends stay the ends");
+        engine.move_job(ids[0], false);
+        assert!(engine.unqueue(ids[2]) && !engine.unqueue(ids[2]));
+        engine.move_job(99, true);
+        assert_eq!((seeds(), engine.waiting()), (vec![0, 1], 2));
+    }
+
+    #[test]
     fn memory_errors_say_what_to_do() {
         let p = execution_problem(&json!({ "exception_type": "torch.OutOfMemoryError", "exception_message": "Allocation on device", "node_type": "KSampler" }));
         assert!(p.title.contains("out of memory") && p.detail.contains("smaller size"));
@@ -414,7 +460,7 @@ mod tests {
         std::fs::write(&photo, PIXEL).unwrap();
         let settings = Settings { outputs: out.clone(), ..Settings::default() };
         let (engine, events) = Engine::start(settings.clone());
-        static MARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static EDIT_FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let paths = engine.rt.block_on(async {
             let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             engine.port.store(server.local_addr().unwrap().port(), Relaxed);
@@ -457,9 +503,8 @@ mod tests {
                         while let Ok(Ok(more @ 1..)) = tokio::time::timeout(std::time::Duration::from_millis(50), s.read(&mut head)).await {
                             all.extend_from_slice(&head[..more]);
                         }
-                        if String::from_utf8_lossy(&all).contains("\"marked-bloom-0.png\"") {
-                            MARKED.fetch_add(1, Relaxed);
-                        }
+                        let sent = String::from_utf8_lossy(&all);
+                        EDIT_FILES.fetch_add(["\"marked-bloom-0.png\"", "\"bloom-1.png\"", "\"bloom-keep.png\""].iter().filter(|name| sent.contains(**name)).count(), Relaxed);
                     });
                 }
             });
@@ -473,11 +518,12 @@ mod tests {
             let mut edit = Recipe { mode: crate::recipe::Mode::QwenEdit, ..job.recipe.clone() };
             edit.sources.push(edit.sources[0].clone());
             edit.layout.items.push(Default::default());
+            edit.edit.protect.push(Default::default());
             engine.make(&Job { id: 6, recipe: edit }, &files, &settings).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             [first, second]
         });
-        assert_eq!(MARKED.load(Relaxed), 1);
+        assert_eq!(EDIT_FILES.load(Relaxed), 3, "the marked picture, the plain second one, and what to protect");
         assert_ne!(paths[0], paths[1], "a second image in the same second must not overwrite the first");
         assert_eq!(png_meta::read(&paths[0]).unwrap().seed, 42);
         std::fs::remove_dir_all(&out).unwrap();

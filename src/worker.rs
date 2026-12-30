@@ -11,6 +11,8 @@ use tokio::process::{Child, Command};
 const COMFY: &str = "v0.49.0";
 const COMFY_REPO: &str = "https://github.com/comfyanonymous/ComfyUI";
 const EDIT_REPO: &str = "https://github.com/lbouaraba/comfyui-krea2edit";
+/// PyTorch as it was when this ComfyUI was tried, so a newer release cannot break a fresh setup. Move them together.
+const TORCH: [&str; 3] = ["torch==2.16.0", "torchvision==0.29.2", "torchaudio==2.11.1"];
 /// Loads the untouched v1.2.5 pack from `pack/` and gives its nodes ids of their own.
 const LEGACY_IDS: &str = r#"from .pack import NODE_CLASS_MAPPINGS as _nodes
 
@@ -62,7 +64,7 @@ pub async fn set_up(say: impl Fn(&str)) -> Result<()> {
     }
     say("Getting PyTorch and the rest, about 7 GB the first time");
     let mut pip = Command::new("uv");
-    pip.args(["pip", "install", "--torch-backend=auto", "torch", "torchvision", "torchaudio", "-r"]);
+    pip.args(["pip", "install", "--torch-backend=auto"]).args(TORCH).arg("-r");
     run(pip.arg(root.join("comfyui/requirements.txt")).env("VIRTUAL_ENV", &venv), &say).await?;
     let (file, want) = stamp();
     std::fs::write(file, want)?;
@@ -230,11 +232,12 @@ mod tests {
     fn every_graph() -> Vec<serde_json::Value> {
         use crate::recipe::{LoraUse, Mode, Recipe, Source, Task, speeds};
         // What a mode does not have leaves its graph as it was.
-        let ways: [fn(&mut Recipe); 5] = [
+        let ways: [fn(&mut Recipe); 6] = [
             |_| {},
             |r| r.layout.items.push(Default::default()),
             |r| r.transparent = true,
             |r| r.edit.hold_still = true,
+            |r| r.edit.protect.push(Default::default()),
             |r| (r.edit.extend, r.edit.match_source, r.width, r.height) = (true, false, 1376, 768),
         ];
         let absent = || "absent.safetensors".to_owned();
@@ -255,6 +258,7 @@ mod tests {
                     speed_lora: r.speed_lora.as_ref().map(|_| absent()),
                     edit_lora: r.task_lora().map(|_| absent()),
                     magic_lora: r.writes_caption().then(absent),
+                    keep: r.protects().then(|| "absent.png".to_owned()),
                 };
                 let graph = crate::graph::build(&r, &files, &vec!["absent.png".to_owned(); count]);
                 if !graphs.contains(&graph) {

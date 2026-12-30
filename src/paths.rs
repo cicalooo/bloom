@@ -47,6 +47,9 @@ pub struct Settings {
     /// The benches as they were left, in `Mode` order.
     pub drafts: Vec<Recipe>,
     pub mode: usize,
+    /// Models known to have their own Turbo merged in.
+    pub turbo_models: Vec<String>,
+    pub favourites: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -61,6 +64,8 @@ impl Default for Settings {
             history: true,
             drafts: vec![],
             mode: 0,
+            turbo_models: vec![],
+            favourites: vec![],
         }
     }
 }
@@ -84,6 +89,15 @@ impl Settings {
     pub fn model_roots(&self) -> Vec<PathBuf> {
         std::iter::once(models()).chain(self.extra_models.iter().cloned()).collect()
     }
+}
+
+/// Where the next image goes: in today's folder, under the time and `end`, where there is no file yet.
+pub fn new_image(outputs: &Path, end: &str) -> anyhow::Result<PathBuf> {
+    let now = gtk::glib::DateTime::now_local()?;
+    let dir = outputs.join(now.format("%Y-%m-%d")?.as_str());
+    let stem = format!("{}-{end}", now.format("%H-%M-%S")?);
+    let names = (0..).map(|n| if n == 0 { format!("{stem}.png") } else { format!("{stem}-{n}.png") });
+    Ok(names.map(|n| dir.join(n)).find(|p| !p.exists()).unwrap())
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {

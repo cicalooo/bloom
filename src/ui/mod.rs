@@ -3,10 +3,13 @@ pub mod canvas;
 pub mod drop;
 pub mod flower;
 pub mod models;
+pub mod paint;
+mod queue;
 pub mod strip;
 pub mod viewer;
 
 mod boxes;
+mod grids;
 
 use crate::catalogue::{self, File};
 use crate::engine::{Download, Engine, Event, Problem, plain};
@@ -22,6 +25,7 @@ use flower::Flower;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use models::Models;
+use paint::Paint;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -111,7 +115,9 @@ pub struct App {
     pub window: gtk::ApplicationWindow,
     pub bench: Bench,
     pub canvas: Rc<Canvas>,
-    pub strip: Strip,
+    pub paint: Rc<Paint>,
+    pub strip: Rc<Strip>,
+    star: gtk::ToggleButton,
     pub models: Rc<Models>,
     engine: Arc<Engine>,
     pages: gtk::Stack,
@@ -144,13 +150,20 @@ pub struct App {
     failed: RefCell<Option<Recipe>>,
     setting_up: Cell<bool>,
     made: Cell<u32>,
+    grids: RefCell<Vec<grids::Grid>>,
+    /// A save is on its way.
+    saving: Cell<bool>,
 }
 
 impl App {
-    pub fn new(gtk_app: &gtk::Application, settings: Settings) -> Rc<App> {
+    pub fn new(gtk_app: &gtk::Application, mut settings: Settings) -> Rc<App> {
         let mut drafts: Vec<Recipe> = Mode::ALL.map(Recipe::new).into();
         for saved in &settings.drafts {
             drafts[saved.mode as usize] = saved.clone();
+            // From when this was kept for each bench only.
+            if saved.own_turbo && saved.hand_picked() && !settings.turbo_models.contains(&saved.model) {
+                settings.turbo_models.push(saved.model.clone());
+            }
         }
         let mode = Mode::ALL.get(settings.mode).copied().unwrap_or(Mode::Krea);
         use_font(&settings.font);
@@ -190,12 +203,14 @@ impl App {
         viewer.add_css_class("viewer");
         viewer.update_property(&[gtk::accessible::Property::Label("Image. Scroll to zoom, double-click for full size")]);
         let compare = gtk::ToggleButton::builder().label("Compare").tooltip_text("Drag the line between before and after").build();
+        let star = gtk::ToggleButton::builder().icon_name("starred-symbolic").tooltip_text("Favourite (F)").build();
         let facts = gtk::Label::builder().hexpand(true).xalign(1.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["note"]).build();
         let actions_bar = gtk::Box::builder().spacing(6).margin_start(8).margin_end(8).margin_bottom(4).build();
         for (label, action) in [("Reuse settings", "win.reuse"), ("Vary", "win.vary"), ("Edit", "win.edit"), ("Upscale", "win.upscale")] {
             actions_bar.append(&gtk::Button::builder().label(label).action_name(action).build());
         }
         actions_bar.append(&compare);
+        actions_bar.append(&star);
         actions_bar.append(&facts);
         actions_bar.append(&gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("More for this image").menu_model(&image_menu()).build());
         let image_page = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -207,6 +222,8 @@ impl App {
         booth.add_named(&blank, Some("empty"));
         booth.add_named(&image_page, Some("image"));
         booth.add_named(&canvas.root, Some("boxes"));
+        let paint = Paint::new();
+        booth.add_named(&paint.root, Some("paint"));
 
         let zones = gtk::Box::builder().spacing(5).halign(gtk::Align::Center).valign(gtk::Align::Start).visible(false).css_classes(["zones"]).build();
         let toast_text = gtk::Label::builder().wrap(true).max_width_chars(60).css_classes(["toast"]).build();
@@ -233,7 +250,7 @@ impl App {
         let window = gtk::ApplicationWindow::builder().application(gtk_app).title("bloom").default_width(1280).default_height(800).titlebar(&header).child(&pages).build();
 
         let app = Rc::new(App {
-            window, bench, canvas, strip, models, engine, pages, booth, viewer, tabs, models_button, history, gpu, empty, empty_note, zones,
+            window, bench, canvas, paint, strip, star, models, engine, pages, booth, viewer, tabs, models_button, history, gpu, empty, empty_note, zones,
             trouble, toast, toast_text,
             toast_timer: RefCell::default(),
             actions_bar, facts, compare, settings_menu,
@@ -248,10 +265,13 @@ impl App {
             failed: RefCell::default(),
             setting_up: Cell::new(false),
             made: Cell::new(0),
+            grids: RefCell::default(),
+            saving: Cell::new(false),
         });
         app.wire_header();
         app.wire_bench();
         app.wire_boxes();
+        app.wire_grids();
         app.wire_booth();
         app.wire_drops();
         app.wire_keys(gtk_app);
@@ -286,12 +306,14 @@ impl App {
         }
         f(&mut self.drafts.borrow_mut()[self.mode.get() as usize]);
         self.after_edit();
+        self.save_soon();
     }
 
     /// Changes the open draft from anywhere else, and fills the controls to match.
     pub fn set_draft(self: &Rc<Self>, f: impl FnOnce(&mut Recipe)) {
         f(&mut self.drafts.borrow_mut()[self.mode.get() as usize]);
         self.fill();
+        self.save_soon();
     }
 
     pub fn open_mode(self: &Rc<Self>, mode: Mode) {
@@ -328,6 +350,7 @@ impl App {
             }, qwen_edit.then_some(&called));
         }
         b.edit_part.set_visible(task != Task::Create);
+        b.protect.set_visible(task == Task::Edit);
         b.hold_still.set_visible(qwen_edit);
         b.extend.set_visible(qwen_edit);
         b.transparent.set_visible(matches!(mode, Mode::Qwen | Mode::QwenEdit));
@@ -476,6 +499,7 @@ impl App {
         if r.mode == Mode::QwenEdit {
             self.canvas.mark_on(source(0));
         }
+        self.paint.load(source(0).filter(|_| r.mode.edits()), &r.edit.protect, r.edit.protect_rest, (r.width, r.height));
         b.hold_still.set_active(r.edit.hold_still);
         b.transparent.set_active(r.transparent);
         b.old_print.set_active(r.upscale.old_print);
@@ -521,6 +545,17 @@ impl App {
         if !can_draw {
             b.draw_boxes.set_active(false);
         }
+        let can_protect = r.edit.match_source && !r.see_through() && r.source(0).is_some();
+        b.protect.set_sensitive(can_protect);
+        b.protect.set_label(if r.protects() { "Protect areas, in use" } else { "Protect areas" });
+        b.protect.set_tooltip_text(Some(if can_protect {
+            "Paint over what must not change. Those parts of the image are put back after the edit"
+        } else {
+            "Needs an image to edit, a result of the same size, and a background that is not transparent"
+        }));
+        if !can_protect {
+            b.protect.set_active(false);
+        }
         let change = CONVERSIONS.iter().position(|c| c.name == r.convert);
         b.convert.set_selected(change.map_or(0, |n| n as u32 + 1));
         b.real_row.set_visible(r.mode.converts() && styles::real_lora(r.mode.model()).is_some() && change.is_some_and(|n| CONVERSIONS[n].to_real));
@@ -547,6 +582,9 @@ impl App {
         b.choose_steps(r.speed());
         let bypassed = r.speed_lora.is_some() && r.turbo_lora().is_none();
         b.steps_note.set_label(r.speed().map_or("Your own settings", |n| if bypassed { "Runs on the Turbo in your own model" } else { speeds(r.mode)[n].about }));
+        let other = self.lib.borrow().find(Folder::Models, &r.model).and_then(|e| e.family).filter(|m| *m != r.mode.model());
+        b.model_warning.set_visible(other.is_some());
+        b.model_warning.set_label(&other.map_or(String::new(), |m| format!("Made for {}, so it won't run here", m.title())));
         b.own_turbo.set_visible(r.speed_lora.is_some());
         b.own_turbo.set_sensitive(r.hand_picked());
         b.own_turbo.set_active(bypassed);
@@ -680,11 +718,12 @@ impl App {
             Next::Generate => {
                 // Leave the box canvas to watch the image; going back to it meanwhile is up to them.
                 self.bench.draw_boxes.set_active(false);
+                self.bench.protect.set_active(false);
                 let keep = self.bench.keep_seed.is_active();
                 for n in 0..self.bench.count.value_as_int() as u64 {
                     let mut r = self.draft();
                     r.seed = if keep { r.seed.wrapping_add(n) } else { random_seed() };
-                    self.engine.enqueue(r);
+                    self.enqueue(r);
                 }
                 self.follow.set(true);
                 self.save_session();
@@ -702,6 +741,7 @@ impl App {
             Event::Ready => b.status.set_label("Loading models"),
             Event::Started { id, recipe } => {
                 self.running.set(Some(id));
+                self.fill_queue();
                 self.steps.set(recipe.steps);
                 b.flower.set(recipe.steps, 0);
                 self.empty.set(recipe.steps, 0);
@@ -725,19 +765,22 @@ impl App {
                     self.display(Some(t), None);
                 }
             }
-            Event::Done { path, .. } => {
+            Event::Done { id, path } => {
+                self.settle_grid(id, Some(path.clone()));
                 self.made.set(self.made.get() + 1);
                 self.strip.add(path.clone());
                 if self.follow.get() {
                     self.show(&path);
                 }
             }
-            Event::Failed { recipe, problem, .. } => {
+            Event::Failed { id, recipe, problem } => {
+                self.settle_grid(id, None);
                 self.failed.replace(Some(*recipe));
                 self.report(problem);
             }
             Event::Cancelled { .. } => self.reshow(),
             Event::Idle => {
+                self.fill_queue();
                 let made = self.made.replace(0);
                 if self.running.replace(None).is_some() && made > 0 && !self.window.is_active() {
                     let note = gio::Notification::new(if made == 1 { "Your image is ready" } else { "Your images are ready" });
@@ -829,7 +872,9 @@ impl App {
 
     fn show_page(&self) {
         let boxes = self.mode.get().has_boxes() && self.bench.draw_boxes.is_active();
+        let paint = self.mode.get().edits() && self.bench.protect.is_active();
         self.booth.set_visible_child_name(match () {
+            _ if paint => "paint",
             _ if boxes => "boxes",
             _ if self.viewer.image().is_some() => "image",
             _ => "empty",
@@ -862,6 +907,7 @@ impl App {
             app.shown.replace(Some((path.clone(), recipe)));
             app.loading.set(true);
             app.strip.select(&path);
+            app.star.set_active(app.strip.is_starred(&path));
             app.loading.set(false);
             app.actions_bar.set_visible(true);
             app.display(Some(image), before);
@@ -915,6 +961,10 @@ impl App {
                 0 => format!("There are no bloom images in {}.", dir.display()),
                 n => format!("{} in {} will move to the trash.", count(n), dir.display()),
             };
+            let what = match images.iter().filter(|p| app.strip.is_starred(p)).count() {
+                0 => what,
+                n => format!("{what} That includes {}.", if n == 1 { "1 favourite".into() } else { format!("{n} favourites") }),
+            };
             let rest = if all {
                 "Settings, prompts, model choices and extra model folders go back to how bloom started. Downloaded models and ComfyUI stay."
             } else {
@@ -937,7 +987,7 @@ impl App {
 
     /// Clears `images`, and with `all` everything else a person has set. Model files are never touched.
     async fn reset(self: &Rc<Self>, images: Vec<PathBuf>, all: bool) {
-        self.engine.cancel_all();
+        self.stop_all();
         self.trouble.root.set_reveal_child(false);
         self.failed.replace(None);
         self.shown.replace(None);
@@ -970,6 +1020,7 @@ impl App {
                 change_sources(r, |all| all.iter_mut().filter(|s| !s.path.exists()).for_each(|s| *s = Source::default()));
             }
         }
+        self.engine.settings.lock().unwrap().favourites = self.strip.drop_lost_stars();
         self.open_mode(if all { Mode::Krea } else { self.mode.get() });
         self.load_history();
         self.folders_changed();
@@ -1205,7 +1256,9 @@ impl App {
             }
             d.set_selected(at as u32);
         };
-        set(&self.bench.model, lib.files(Folder::Models, r.mode.model()).iter().map(|e| e.name.clone()).collect(), &r.model);
+        let ours = r.mode.model();
+        self.bench.model_notes.replace(lib.files(Folder::Models, ours).iter().filter_map(|e| Some((e.name.clone(), e.made_for(ours)?))).collect());
+        set(&self.bench.model, lib.files(Folder::Models, ours).iter().map(|e| e.name.clone()).collect(), &r.model);
         for (d, folder, chosen) in [(&self.bench.text_encoder, Folder::TextEncoders, &r.text_encoder), (&self.bench.vae, Folder::Vae, &r.vae)] {
             let names = lib.choices(folder, r.mode.model());
             let now = chosen.clone().unwrap_or_else(|| names[0].clone());
@@ -1264,13 +1317,8 @@ impl App {
             let row = gtk::Box::builder().orientation(gtk::Orientation::Vertical).margin_top(4).margin_bottom(4).build();
             row.append(&label);
             let loaded = [r.turbo_lora(), r.task_lora()].into_iter().flatten().any(|own| e.file_name().starts_with(own));
-            let note = match e.family {
-                _ if loaded => "Already in use here, adding it doubles it".to_owned(),
-                Some(m) if m == ours => String::new(),
-                Some(m) => format!("Made for {}", m.title()),
-                None => "May not fit this model".into(),
-            };
-            if !note.is_empty() {
+            let note = if loaded { Some("Already in use here, adding it doubles it".to_owned()) } else { e.made_for(ours) };
+            if let Some(note) = note {
                 row.append(&gtk::Label::builder().label(note).xalign(0.0).css_classes(["note"]).build());
             }
             let item = gtk::ListBoxRow::builder().child(&row).name(&e.name).build();
@@ -1290,6 +1338,33 @@ impl App {
         if let Err(e) = saved {
             self.toast(&format!("Settings could not be saved: {}", plain(&e)));
         }
+    }
+
+    /// Saves a moment from now, so a crash costs no more than the last few words.
+    fn save_soon(self: &Rc<Self>) {
+        if !self.saving.replace(true) {
+            glib::timeout_add_local_once(Duration::from_secs(2), glib::clone!(#[strong(rename_to = app)] self, move || {
+                app.saving.set(false);
+                app.save_session();
+            }));
+        }
+    }
+
+    /// Remembers whether the open model has its own Turbo, on every bench that uses it.
+    fn bypass_turbo(self: &Rc<Self>, on: bool) {
+        if self.loading.get() {
+            return;
+        }
+        let model = self.draft().model;
+        {
+            let known = &mut self.engine.settings.lock().unwrap().turbo_models;
+            known.retain(|m| *m != model);
+            if on {
+                known.push(model.clone());
+            }
+        }
+        self.drafts.borrow_mut().iter_mut().filter(|r| r.model == model).for_each(|r| r.own_turbo = on);
+        self.edit(|_| ());
     }
 
     // ---- wiring --------------------------------------------------------------------------
@@ -1429,6 +1504,15 @@ impl App {
         });
         on!(b.real[0], connect_clicked, |app, _b| app.use_real_lora(false));
         on!(b.real[1], connect_clicked, |app, _b| app.use_real_lora(true));
+        on!(b.protect, connect_toggled, |app, t| {
+            if t.is_active() {
+                app.bench.draw_boxes.set_active(false);
+            }
+            app.show_page();
+        });
+        self.paint.connect_changed(glib::clone!(#[weak(rename_to = app)] self, move || app.edit(|r| {
+            (r.edit.protect, r.edit.protect_rest) = (app.paint.strokes(), app.paint.rest.is_active());
+        })));
         on!(b.hold_still, connect_toggled, |app, c| app.edit(|r| r.edit.hold_still = c.is_active()));
         on!(b.transparent, connect_toggled, |app, c| app.edit(|r| r.transparent = c.is_active()));
         on!(b.old_print, connect_toggled, |app, c| app.edit(|r| r.upscale.old_print = c.is_active()));
@@ -1463,10 +1547,11 @@ impl App {
         let picked = |d: &gtk::DropDown| d.selected_item().and_downcast::<gtk::StringObject>().map(|s| s.string().to_string());
         on!(b.model, connect_selected_item_notify, |app, d| {
             if let Some(m) = picked(d) {
-                app.edit(|r| r.model = m);
+                let own_turbo = app.engine.settings.lock().unwrap().turbo_models.contains(&m);
+                app.edit(|r| (r.model, r.own_turbo) = (m, own_turbo));
             }
         });
-        on!(b.own_turbo, connect_toggled, |app, c| app.edit(|r| r.own_turbo = c.is_active()));
+        on!(b.own_turbo, connect_toggled, |app, c| app.bypass_turbo(c.is_active()));
         // The first entry is the mode's own file, kept as "no choice" so it follows what is on disk.
         on!(b.text_encoder, connect_selected_item_notify, |app, d| app.edit(|r| r.text_encoder = picked(d).filter(|_| d.selected() > 0)));
         on!(b.vae, connect_selected_item_notify, |app, d| app.edit(|r| r.vae = picked(d).filter(|_| d.selected() > 0)));
@@ -1542,7 +1627,7 @@ impl App {
         b.add_lora.set_popover(Some(&menu));
 
         on!(b.generate, connect_clicked, |app, _b| app.press());
-        on!(b.stop, connect_clicked, |app, _b| app.engine.cancel_all());
+        on!(b.stop, connect_clicked, |app, _b| app.stop_all());
     }
 
     fn wire_slot(self: &Rc<Self>, slot: &Slot, how: Use) {
@@ -1559,6 +1644,17 @@ impl App {
     }
 
     fn wire_booth(self: &Rc<Self>) {
+        self.star.connect_toggled(glib::clone!(#[strong(rename_to = app)] self, move |b| {
+            if app.loading.get() {
+                return;
+            }
+            let Some(path) = app.shown_path() else { return };
+            app.loading.set(true);
+            app.engine.settings.lock().unwrap().favourites = app.strip.star(&path, b.is_active());
+            app.strip.select(&path);
+            app.loading.set(false);
+            app.save_session();
+        }));
         self.compare.connect_toggled(glib::clone!(#[strong(rename_to = app)] self, move |b| app.viewer.compare(b.is_active())));
         // Dragging the image takes it to another app, unless the drag is panning or comparing.
         self.viewer.add_controller(strip::drag_out(glib::clone!(#[strong(rename_to = app)] self, move || {
@@ -1587,7 +1683,7 @@ impl App {
         self.trouble.again.connect_clicked(glib::clone!(#[strong(rename_to = app)] self, move |_| {
             app.trouble.root.set_reveal_child(false);
             if let Some(r) = app.failed.take() {
-                app.engine.enqueue(r);
+                app.enqueue(r);
             }
         }));
 
@@ -1606,7 +1702,7 @@ impl App {
             if let Some(mut r) = app.shown_recipe() {
                 r.seed = random_seed();
                 app.follow.set(true);
-                app.engine.enqueue(r);
+                app.enqueue(r);
             }
         });
         fn give(app: &Rc<App>, how: Use) {
@@ -1651,7 +1747,7 @@ impl App {
             let speed = speeds(r.mode).iter().min_by_key(|s| s.steps.abs_diff(steps)).unwrap();
             r.set_speed(speed);
             app.follow.set(true);
-            app.engine.enqueue(r);
+            app.enqueue(r);
         }));
         self.window.add_action(&rerun);
     }
@@ -1714,12 +1810,13 @@ impl App {
             if focus.is_none() && app.canvas.area.is_mapped() && key != gdk::Key::Tab && app.canvas.key(key, mods) == glib::Propagation::Stop {
                 return glib::Propagation::Stop;
             }
-            let on_image = focus.is_some_and(|f| f.is_ancestor(&app.strip.root) || f == *app.viewer.upcast_ref::<gtk::Widget>());
+            let on_image = focus.is_some_and(|f| f.is_ancestor(&app.strip.list) || f == *app.strip.list.upcast_ref::<gtk::Widget>() || f == *app.viewer.upcast_ref::<gtk::Widget>());
             match key {
-                gdk::Key::Escape if app.running.get().is_some() => app.engine.cancel_all(),
+                gdk::Key::Escape if app.running.get().is_some() => app.stop_all(),
                 gdk::Key::Left if on_image => app.strip.step(-1),
                 gdk::Key::Right if on_image => app.strip.step(1),
                 gdk::Key::Delete if on_image => app.trash(),
+                gdk::Key::f if on_image && app.shown_path().is_some() => app.star.set_active(!app.star.is_active()),
                 gdk::Key::c if on_image && mods.contains(gdk::ModifierType::CONTROL_MASK) => {
                     let _ = WidgetExt::activate_action(&app.window, "win.copy", None);
                 }
@@ -1840,7 +1937,7 @@ fn put_source(r: &mut Recipe, n: usize, source: Source) {
     });
 }
 
-/// Changes a draft's pictures and what follows from them. Areas marked on the first one go when it does.
+/// Changes a draft's pictures and what follows from them. What was marked or painted on the first one goes when it does.
 fn change_sources(r: &mut Recipe, f: impl FnOnce(&mut Vec<Source>)) {
     let first = r.source(0).cloned();
     f(&mut r.sources);
@@ -1849,6 +1946,7 @@ fn change_sources(r: &mut Recipe, f: impl FnOnce(&mut Vec<Source>)) {
     }
     if r.mode.edits() && r.source(0) != first.as_ref() {
         r.layout.items.clear();
+        r.edit.protect.clear();
     }
     r.follow_source();
 }

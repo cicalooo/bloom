@@ -12,6 +12,9 @@ use std::rc::Rc;
 impl App {
     pub(super) fn wire_boxes(self: &Rc<Self>) {
         self.bench.draw_boxes.connect_toggled(glib::clone!(#[strong(rename_to = app)] self, move |b| {
+            if b.is_active() {
+                app.bench.protect.set_active(false);
+            }
             app.show_page();
             if b.is_active() {
                 app.canvas.area.grab_focus();

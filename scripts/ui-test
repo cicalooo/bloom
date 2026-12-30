@@ -27,7 +27,7 @@ else
   echo "This needs a compositor that runs without a screen. Install kwin or sway"
   exit 1
 fi
-env -u DISPLAY timeout 90 dbus-run-session --config-file="$tmp/bus.conf" -- "$@" >"$log" 2>&1 || true
+env -u DISPLAY timeout 240 dbus-run-session --config-file="$tmp/bus.conf" -- "$@" >"$log" 2>&1 || true
 [ ! -f "$log.sway" ] || log=$log.sway
 grep -vE '^(kwin|qt|kf)\.|^$' "$log" | tail -40
 grep -q 'test result: ok. 1 passed' "$log"

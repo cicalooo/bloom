@@ -88,6 +88,8 @@ Changes a picture you give it. Say what to change and what should stay.
 - **Anything to Real** (Klein, Qwen) is a second way to get to a photo, for when the wording alone falls short. It adds a LoRA, and only when you pick it.
 - **Keep untouched areas exact** (Ideogram) puts the original pixels back wherever nothing changed.
 
+- **Protect areas** (every model) lets you paint over what must not change, and puts those parts of the picture back after the edit. Or paint only what may change, and protect the rest. It needs a result of the same size as the picture.
+
 Qwen has more ways to edit:
 
 - **Several pictures.** Add up to 10. In the prompt, call them `<image1>`, `<image2>` and so on, in the order of the slots. The first is the one being edited. Take one out and the others keep their slot.
@@ -116,6 +118,9 @@ Images are saved in `Pictures/bloom`, in a folder for each day. Every PNG holds 
 - **History** in the title bar shows or hides the strip of images you have made. The folder button beside it opens where they are saved.
 - **Vary** makes the picture again with a new seed. **Edit** and **Upscale** open it in those modes.
 - **Compare** slides between before and after.
+- **Search** finds your images by words from the prompt, model, LoRA, style, seed or date. The star keeps favourites, and the star next to the search shows only those.
+- **Compare in a grid**, next to the main button, makes one prompt with several step counts, model files, LoRA strengths or models, and puts them on one labelled sheet. Pick a second direction to combine two.
+- **Waiting images** are listed under the main button, where you can move or remove them.
 - Right-click an image for more, such as the same seed at other steps.
 - Drop a picture on the window to edit it, start from it, trace boxes over it or reuse its settings. Pictures dragged or copied from a web page work too, and are fetched if the browser only gives their address. Drag a result out to use it in another app.
 
@@ -125,7 +130,7 @@ The gear in the title bar sets where images are saved, the font, and extra argum
 
 | | Partial reset | Factory reset |
 | --- | --- | --- |
-| Images bloom made | to the trash | to the trash |
+| Images bloom made, favourites too | to the trash | to the trash |
 | Copies of pictures you dropped or pasted in | kept | to the trash |
 | Prompts and model choices | kept | cleared |
 | Settings and extra model folders | kept | cleared |
@@ -143,6 +148,7 @@ Pictures in the same folder that bloom didn't make are left alone.
 | Alt+1, 2, 3 | Create, Edit, Upscale |
 | Ctrl+V | Put a copied image, or several copied files, in the first empty slots. In a text or number field it pastes text as usual |
 | Left, Right, Delete | Browse images, move one to the trash |
+| F | Make the open image a favourite |
 
 On the box canvas:
 
@@ -177,7 +183,9 @@ Symlinks work. To use a folder you already have, such as another ComfyUI's `mode
 
 New files show up within a few seconds. Every list shows all your files, with the ones that fit the open model first. Type in a list to narrow it down by file name. A base model you pick yourself stays when you change the number of steps.
 
-Some step counts add a Turbo LoRA to the model. If the model you picked already has Turbo merged in, turn on **Turbo bypass** under it, so it isn't applied twice.
+Some step counts add a Turbo LoRA to the model. If the model you picked already has Turbo merged in, turn on **Turbo bypass** under it, so it isn't applied twice. bloom remembers that for each model.
+
+The model list says when a file was made for another model. You can still pick it, but it won't run.
 
 ## Update and remove
 
@@ -205,6 +213,7 @@ bloom is one Rust crate using GTK 4. The parts worth knowing:
 | --- | --- |
 | `src/recipe.rs` | models, modes, step presets, and everything needed to make an image again |
 | `src/graph.rs` | the ComfyUI workflow for each mode |
+| `src/grid.rs`, `src/mask.rs` | comparison sheets, and the protected parts of an edit |
 | `src/catalogue.rs` | what the Models page offers |
 | `src/library.rs` | which model a file belongs to |
 | `src/worker.rs`, `src/engine.rs` | setting up and running ComfyUI |
@@ -216,7 +225,7 @@ The Krea 2 adapters need two versions of the same node pack, [comfyui-krea2edit]
     scripts/ui-test            # the real window, on a headless KWin or sway
     cargo test -- --ignored --skip the_whole_window   # the real ComfyUI on the CPU, and a small download
 
-No test runs a model. `PLAN.md` is the plan bloom started from; where the two differ, the code is right.
+GitHub runs the first two for every push. No test runs a model. `PLAN.md` is the plan bloom started from; where the two differ, the code is right.
 
 ## Licence
 

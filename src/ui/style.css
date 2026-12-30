@@ -136,3 +136,4 @@ dropdown listview > row { padding: 3px 8px; min-height: 20px; }
 /* The way to a licence page: a line of text, so Download stays the one button in its row. */
 button.terms { background: none; color: #6ea6ff; padding: 0; min-height: 0; font-size: 12px; }
 button.terms:hover { background: none; text-decoration: underline; }
+.star { color: var(--accent); margin: 3px; -gtk-icon-size: 12px; -gtk-icon-shadow: 0 0 3px black; }

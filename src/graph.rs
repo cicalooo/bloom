@@ -13,6 +13,8 @@ pub struct Files {
     /// The LoRA the task itself needs: an edit adapter, or the upscaler.
     pub edit_lora: Option<String>,
     pub magic_lora: Option<String>,
+    /// The uploaded name of the picture from `mask::keep`.
+    pub keep: Option<String>,
 }
 
 pub const SAMPLER: &str = "sampler";
@@ -56,6 +58,7 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
     if !matches!(r.mode.model(), Model::Krea | Model::Moss) {
         let on = Loaded { plain, model, clip, vae };
         let image = if r.mode.model() == Model::Qwen { qwen(r, images, &mut add, on) } else { custom(r, f, images, &mut add, on) };
+        let image = put_back(f, &mut add, image);
         add(RESULT, "PreviewImage", json!({ "images": image }));
         return Value::Object(g);
     }
@@ -138,8 +141,17 @@ pub fn build(r: &Recipe, f: &Files, images: &[String]) -> Value {
         "sampler_name": r.sampler, "scheduler": r.scheduler, "denoise": denoise,
     }));
     let image = add("decoded", "VAEDecode", json!({ "samples": sampled, "vae": vae }));
+    let image = put_back(f, &mut add, image);
     add(RESULT, "PreviewImage", json!({ "images": image }));
     Value::Object(g)
+}
+
+/// Lays the protected parts of the original over the result.
+fn put_back(f: &Files, add: &mut impl FnMut(&str, &str, Value) -> Value, image: Value) -> Value {
+    let Some(name) = &f.keep else { return image };
+    let original = add("keep", "LoadImage", json!({ "image": name }));
+    // What is see-through in the file is what `LoadImage` hands over as its mask.
+    add("protected", "ImageCompositeMasked", json!({ "destination": image, "source": original, "mask": ["keep", 1], "x": 0, "y": 0, "resize_source": false }))
 }
 
 struct Loaded {
@@ -347,6 +359,7 @@ mod tests {
             speed_lora: r.speed_lora.clone(),
             edit_lora: r.task_lora().map(str::to_owned),
             magic_lora: r.writes_caption().then(|| MAGIC_LORA.to_owned()),
+            keep: r.protects().then(|| "keep.png".to_owned()),
         }
     }
 
@@ -626,6 +639,23 @@ mod tests {
         let g = build(&r, &files(&r), &[]);
         check(&g, &nodes());
         assert!(g.get("magic").is_none() && g["text"]["inputs"]["text"].as_str().unwrap().contains(r#""bbox":[0,0,500,500]"#));
+    }
+
+    #[test]
+    fn protected_parts_go_over_the_result_in_every_edit() {
+        for mode in Mode::ALL.into_iter().filter(|m| m.edits()) {
+            let mut r = Recipe { prompt: "tulips".into(), sources: vec![source()], ..Recipe::new(mode) };
+            r.edit.protect.push(Default::default());
+            r.follow_source();
+            let g = build(&r, &files(&r), &["up.png".to_owned()]);
+            check(&g, &nodes());
+            assert_eq!(g[RESULT]["inputs"]["images"], json!(["protected", 0]), "{mode:?}");
+            r.edit.match_source = false;
+            assert!(build(&r, &files(&r), &["up.png".to_owned()]).get("protected").is_none(), "another shape would not line up");
+        }
+        let mut r = Recipe { transparent: true, sources: vec![source()], ..Recipe::new(Mode::QwenEdit) };
+        r.edit.protect.push(Default::default());
+        assert!(!r.protects() && !Recipe { mode: Mode::Klein, transparent: false, ..r }.protects());
     }
 
     /// Settings from the LoRA's card and its published workflow.

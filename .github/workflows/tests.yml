@@ -1,0 +1,30 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    # bloom needs GTK 4.16, which is newer than what Ubuntu's own runner has.
+    container: archlinux:latest
+    steps:
+      - name: Install what bloom is built and tested with
+        run: pacman -Syu --noconfirm --needed base-devel dbus git gtk4 noto-fonts rust sway
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Tests
+        run: cargo test --locked
+      - name: The window
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          scripts/ui-test

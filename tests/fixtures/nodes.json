@@ -1282,5 +1282,40 @@
    "IMAGE",
    "MASK"
   ]
+ },
+ "ImageCompositeMasked": {
+  "inputs": {
+   "destination": {
+    "type": "IMAGE",
+    "required": true
+   },
+   "source": {
+    "type": "IMAGE",
+    "required": true
+   },
+   "x": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   },
+   "y": {
+    "type": "INT",
+    "required": true,
+    "min": 0,
+    "max": 16384
+   },
+   "resize_source": {
+    "type": "BOOLEAN",
+    "required": true
+   },
+   "mask": {
+    "type": "MASK",
+    "required": false
+   }
+  },
+  "outputs": [
+   "IMAGE"
+  ]
  }
 }

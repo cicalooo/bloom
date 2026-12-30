@@ -1,4 +1,5 @@
 use crate::layout::Layout;
+use crate::mask::Stroke;
 use crate::styles;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -257,6 +258,10 @@ pub struct Edit {
     pub hold_still: bool,
     /// Qwen: keep the picture as it is and fill the space around it.
     pub extend: bool,
+    /// Painted over the picture: these parts come back as they were.
+    pub protect: Vec<Stroke>,
+    /// The painted parts are the ones that may change, and everything else comes back.
+    pub protect_rest: bool,
 }
 
 impl Default for Edit {
@@ -271,6 +276,8 @@ impl Default for Edit {
             match_source: true,
             hold_still: false,
             extend: false,
+            protect: vec![],
+            protect_rest: false,
         }
     }
 }
@@ -631,6 +638,11 @@ impl Recipe {
     /// Whether the result keeps its transparency. Everything else comes out opaque.
     pub fn see_through(&self) -> bool {
         self.transparent && matches!(self.mode, Mode::Qwen | Mode::QwenEdit) && !self.extends()
+    }
+
+    /// Whether painted parts of the picture are put back afterwards. They only line up when the result has its shape.
+    pub fn protects(&self) -> bool {
+        self.mode.edits() && self.edit.match_source && !self.edit.protect.is_empty() && !self.see_through()
     }
 
     /// Whether new space is added around the picture.

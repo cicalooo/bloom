@@ -206,10 +206,11 @@ pub fn ingest(from: &Dropped) -> Result<Source> {
         Dropped::Link(url) => bail!("{url} was not fetched"),
         Dropped::Files(f) => {
             let path = f.first().context("Nothing was dropped")?;
-            if let Some(r) = png_meta::read(path)
-                && r.width as f64 * r.height as f64 <= MAX_PIXELS
+            // By its own size: a comparison is much larger than the images its settings describe.
+            if png_meta::read(path).is_some()
+                && let Some((_, width, height)) = Pixbuf::file_info(path)
+                && width as f64 * height as f64 <= MAX_PIXELS
             {
-                let (_, width, height) = Pixbuf::file_info(path).context("This image can't be read")?;
                 return Ok(Source { path: path.clone(), width: width as u32, height: height as u32 });
             }
             std::fs::read(path).with_context(|| format!("{} can't be opened", path.display()))?

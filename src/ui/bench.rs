@@ -5,6 +5,9 @@ use crate::recipe::{EditLora, Mode, PLACEMENTS, Task, speeds};
 use crate::styles::{CONVERSIONS, STYLES};
 use gtk::prelude::*;
 use gtk::{glib, pango};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 pub const SHAPES: [(&str, f64); 11] = [
     ("Square", 1.0),
@@ -88,6 +91,8 @@ pub struct Bench {
     pub edit_part: gtk::Box,
     /// As many as any mode takes. The ones past the first empty slot stay out of sight.
     pub pictures: Vec<Slot>,
+    /// Opens the picture to paint over what must not change.
+    pub protect: gtk::ToggleButton,
     pub hold_still: gtk::CheckButton,
     pub convert_row: gtk::Box,
     pub convert: gtk::DropDown,
@@ -139,6 +144,8 @@ pub struct Bench {
     pub keep_seed: gtk::ToggleButton,
     pub count: gtk::SpinButton,
     pub model: gtk::DropDown,
+    pub model_notes: Notes,
+    pub model_warning: gtk::Label,
     pub own_turbo: gtk::CheckButton,
     pub text_encoder: gtk::DropDown,
     pub vae: gtk::DropDown,
@@ -157,6 +164,10 @@ pub struct Bench {
     pub generate_label: gtk::Label,
     pub flower: Flower,
     pub stop: gtk::Button,
+    pub grid: gtk::MenuButton,
+    /// Shows how many images wait, and lists them.
+    pub queue: gtk::MenuButton,
+    pub queue_list: gtk::ListBox,
     pub status: gtk::Label,
     pub progress: gtk::ProgressBar,
 }
@@ -199,20 +210,34 @@ fn choices(items: &[&str]) -> gtk::DropDown {
     gtk::DropDown::builder().model(&gtk::StringList::new(items)).hexpand(true).build()
 }
 
-/// A list of model files, shown without their extension. Typing in it narrows it by file name.
-fn file_choice(about: &str) -> gtk::DropDown {
-    let shorten = gtk::SignalListItemFactory::new();
-    shorten.connect_setup(|_, i| {
-        let l = gtk::Label::builder().xalign(0.0).ellipsize(pango::EllipsizeMode::Middle).build();
-        i.downcast_ref::<gtk::ListItem>().unwrap().set_child(Some(&l));
+/// What to say under some of the files in a list, by file.
+pub type Notes = Rc<RefCell<HashMap<String, String>>>;
+
+/// Rows of file names without their extension, each with its note if it has one.
+fn file_rows(notes: Notes) -> gtk::SignalListItemFactory {
+    let rows = gtk::SignalListItemFactory::new();
+    rows.connect_setup(|_, i| {
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        b.append(&gtk::Label::builder().xalign(0.0).ellipsize(pango::EllipsizeMode::Middle).build());
+        b.append(&gtk::Label::builder().xalign(0.0).css_classes(["note"]).build());
+        i.downcast_ref::<gtk::ListItem>().unwrap().set_child(Some(&b));
     });
-    shorten.connect_bind(|_, i| {
+    rows.connect_bind(move |_, i| {
         let i = i.downcast_ref::<gtk::ListItem>().unwrap();
         let text = i.item().and_downcast::<gtk::StringObject>().map(|s| s.string()).unwrap_or_default();
-        let label = i.child().and_downcast::<gtk::Label>().unwrap();
-        label.set_label(text.trim_end_matches(".safetensors"));
-        label.set_tooltip_text(Some(&text));
+        let label = |w: Option<gtk::Widget>| w.and_downcast::<gtk::Label>().unwrap();
+        let (name, note) = (label(i.child().unwrap().first_child()), label(i.child().unwrap().last_child()));
+        name.set_label(text.trim_end_matches(".safetensors"));
+        name.set_tooltip_text(Some(&text));
+        let said = notes.borrow().get(text.as_str()).cloned();
+        note.set_visible(said.is_some());
+        note.set_label(&said.unwrap_or_default());
     });
+    rows
+}
+
+/// A list of model files. Typing in it narrows it by file name. The notes show in the open list only.
+fn file_choice(about: &str, notes: &Notes) -> gtk::DropDown {
     let text = gtk::PropertyExpression::new(gtk::StringObject::static_type(), gtk::Expression::NONE, "string");
     gtk::DropDown::builder()
         .hexpand(true)
@@ -220,7 +245,8 @@ fn file_choice(about: &str) -> gtk::DropDown {
         .enable_search(true)
         .search_match_mode(gtk::StringFilterMatchMode::Substring)
         // After the expression, which brings its own rows that never shorten a name.
-        .factory(&shorten)
+        .factory(&file_rows(Notes::default()))
+        .list_factory(&file_rows(notes.clone()))
         .tooltip_text(about)
         .build()
 }
@@ -259,6 +285,7 @@ impl Bench {
         }
         let hold_still = gtk::CheckButton::with_label("Hold still");
         hold_still.set_tooltip_text(Some("Adds a LoRA that keeps everything you did not mention in place. Leave it off when something should move, such as a pose"));
+        let protect = gtk::ToggleButton::builder().halign(gtk::Align::Start).build();
         let adapter_row = gtk::Box::builder().css_classes(["linked"]).homogeneous(true).build();
         let mut adapters: Vec<gtk::ToggleButton> = vec![];
         for lora in EditLora::ALL {
@@ -290,6 +317,7 @@ impl Bench {
         let real_row = gtk::Box::builder().css_classes(["linked"]).homogeneous(true).build();
         real.iter().for_each(|b| real_row.append(b));
         edit_part.append(&slots);
+        edit_part.append(&protect);
         edit_part.append(&hold_still);
         edit_part.append(&convert_row);
         edit_part.append(&real_row);
@@ -390,16 +418,19 @@ impl Bench {
         body.append(&size_part);
 
         // The files behind the flowers. Picking a base model here holds it while the steps change.
-        let model = file_choice("Base model. One you pick here stays when you change steps");
-        let text_encoder = file_choice("CLIP, the text encoder");
-        let vae = file_choice("VAE");
+        let model_notes = Notes::default();
+        let model = file_choice("Base model. One you pick here stays when you change steps", &model_notes);
+        let text_encoder = file_choice("CLIP, the text encoder", &Notes::default());
+        let vae = file_choice("VAE", &Notes::default());
         let files = grid();
         let own_turbo = gtk::CheckButton::with_label("Turbo bypass");
         line(&files, 0, "Model", &model);
-        files.attach(&own_turbo, 1, 1, 1, 1);
-        line(&files, 2, "CLIP", &text_encoder);
-        line(&files, 3, "VAE", &vae);
-        for (at, folder) in [(0, Folder::Models), (2, Folder::TextEncoders), (3, Folder::Vae)] {
+        let model_warning = gtk::Label::builder().xalign(0.0).wrap(true).visible(false).css_classes(["note"]).build();
+        files.attach(&model_warning, 1, 1, 2, 1);
+        files.attach(&own_turbo, 1, 2, 1, 1);
+        line(&files, 3, "CLIP", &text_encoder);
+        line(&files, 4, "VAE", &vae);
+        for (at, folder) in [(0, Folder::Models), (3, Folder::TextEncoders), (4, Folder::Vae)] {
             files.attach(&open_folder(folder), 2, at, 1, 1);
         }
         body.append(&files);
@@ -467,9 +498,14 @@ impl Bench {
         let status = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["note"]).build();
         let progress = gtk::ProgressBar::builder().visible(false).build();
         let foot = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(5).css_classes(["bench-foot"]).build();
-        foot.append(&row(&[&generate, &stop]));
+        let grid = gtk::MenuButton::builder().icon_name("view-grid-symbolic").tooltip_text("Compare: make this in several ways, side by side").build();
+        foot.append(&row(&[&generate, &grid, &stop]));
         foot.append(&progress);
-        foot.append(&status);
+        status.set_hexpand(true);
+        let queue_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
+        let queue_scroll = gtk::ScrolledWindow::builder().child(&queue_list).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(320).min_content_width(340).build();
+        let queue = gtk::MenuButton::builder().popover(&gtk::Popover::builder().child(&queue_scroll).build()).valign(gtk::Align::Start).tooltip_text("See, reorder or remove the images that are waiting").visible(false).build();
+        foot.append(&row(&[&status, &queue]));
 
         let scroll = gtk::ScrolledWindow::builder().child(&body).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
         let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).width_request(330).css_classes(["bench"]).build();
@@ -479,10 +515,10 @@ impl Bench {
         Bench {
             root, task_row, tasks, convert_row, convert, real_row, real, adapter_part, words, magic, background,
             upscale_part, upscale_to, upscale_strength, upscale_note, steps_part, size_part, snapback, tuning: g,
-            edit_part, pictures, hold_still, transparent, old_print, extend, extend_note, adapters, adapter_note, prompt, buffers, prompt_hint, negative, style_row, style, hold_row, hold,
+            edit_part, pictures, protect, hold_still, transparent, old_print, extend, extend_note, adapters, adapter_note, prompt, buffers, prompt_hint, negative, style_row, style, hold_row, hold,
             boxes_part, draw_boxes, boxes_menu, boxes, start_part, start, change, steps, steps_note, shape, area, flip,
-            match_source, size, loras, add_lora, seed, keep_seed, count, model, own_turbo, text_encoder, vae, step_count, cfg, sampler, scheduler,
-            edit_more, hold_a, grounding, place, place_a, generate, generate_label, flower, stop, status, progress,
+            match_source, size, loras, add_lora, seed, keep_seed, count, model, model_notes, model_warning, own_turbo, text_encoder, vae, step_count, cfg, sampler, scheduler,
+            edit_more, hold_a, grounding, place, place_a, generate, generate_label, flower, stop, grid, queue, queue_list, status, progress,
         }
     }
 

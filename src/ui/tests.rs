@@ -135,6 +135,171 @@ fn press(app: &App, key: gdk::Key, mods: gdk::ModifierType) {
     keys.unwrap().emit_by_name::<bool>("key-pressed", &[&glib::translate::IntoGlib::into_glib(key), &0u32, &mods]);
 }
 
+/// The list of waiting images, comparison sheets, and finding images again.
+fn queue_and_grids(app: &Rc<App>, home: &Path, made: &Path) {
+    let b = &app.bench;
+    // A ComfyUI that never answers keeps the first job busy, so the others wait.
+    let python = home.join("install/venv/bin/python");
+    std::fs::create_dir_all(home.join("install/base")).unwrap();
+    std::fs::write(&python, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&python, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    app.open_mode(Mode::Krea);
+    app.set_draft(|r| *r = Recipe { prompt: "from the file".into(), seed: 100, loras: vec![LoraUse { name: "my_style.safetensors".into(), strength: 0.8, on: true }], ..Recipe::new(Mode::Krea) });
+    b.seed.set_text("100");
+    b.count.set_value(4.0);
+    b.generate.emit_clicked();
+    let seeds = || app.engine.queued().iter().map(|(_, r)| r.seed).collect::<Vec<_>>();
+    wait_for("three wait", || app.running.get().is_some() && seeds() == [101, 102, 103]);
+    assert!(b.queue.is_visible() && b.queue.label().as_deref() == Some("3 waiting"));
+    let press = |row: i32, which: usize| {
+        let mut buttons = vec![];
+        every(b.queue_list.row_at_index(row).unwrap().upcast_ref(), &mut |w| buttons.extend(w.downcast_ref::<gtk::Button>().cloned()));
+        assert!(buttons[which].is_sensitive());
+        buttons[which].emit_clicked();
+    };
+    press(2, 0);
+    assert_eq!(seeds(), [101, 103, 102]);
+    press(0, 1);
+    assert_eq!(seeds(), [103, 101, 102]);
+    press(1, 2);
+    assert_eq!((seeds(), b.queue.label().as_deref()), (vec![103, 102], Some("2 waiting")));
+    b.stop.emit_clicked();
+    wait_for("everything stops", || app.running.get().is_none());
+    assert!(!b.queue.is_visible() && seeds().is_empty());
+    b.count.set_value(1.0);
+
+    // The menu offers what is here, and says how many images that makes.
+    let kinds = app.grid_kinds();
+    let names: Vec<&str> = kinds.iter().map(|k| k.0.as_str()).collect();
+    assert_eq!(names, ["Steps", "Model files", "my_style", "Models"]);
+    let labels = |n: usize| kinds[n].1.iter().map(|c| c.label.as_str()).collect::<Vec<_>>();
+    assert_eq!((labels(0), labels(1).len()), (vec!["2 steps", "4 steps", "8 steps", "52 steps"], 3));
+    // Ideogram still lacks the file that writes its prompts, so it is not offered.
+    assert_eq!(labels(3), ["Krea 2, 8 steps", "MOSS, 8 steps", "Flux 2, 8 steps", "Klein, 4 steps", "Qwen, 8 steps"]);
+    b.grid.popup();
+    settle(300);
+    let mut go = None;
+    every(b.grid.popover().unwrap().upcast_ref(), &mut |w| go = go.take().or_else(|| w.downcast_ref::<gtk::Button>().filter(|b| b.has_css_class("generate")).cloned()));
+    assert_eq!(go.as_ref().unwrap().label().as_deref(), Some("Make 4 images"));
+    b.grid.popdown();
+
+    // Two by two, of which one is taken out before it starts.
+    let images = app.strip.selection.n_items();
+    app.make_grid(&kinds[0].1[..2], &kinds[2].1[2..4]);
+    wait_for("the rest wait", || app.engine.waiting() == 3 && app.running.get().is_some());
+    let ids: Vec<u64> = std::iter::once(app.running.get().unwrap()).chain(app.engine.queued().into_iter().map(|q| q.0)).collect();
+    let same: Vec<_> = app.engine.queued().iter().map(|(_, r)| (r.steps, r.loras[0].strength, r.seed)).collect();
+    assert_eq!(same, [(4, 0.5, 100), (2, 0.75, 100), (4, 0.75, 100)]);
+    press(0, 2);
+    for id in [ids[0], ids[2], ids[3]] {
+        app.settle_grid(id, Some(made.into()));
+    }
+    let newest = || app.strip.selection.item(0).and_downcast::<glib::BoxedAnyObject>().map(|p| p.borrow::<PathBuf>().clone());
+    wait_for("the sheet", || newest().is_some_and(|p| p.to_string_lossy().ends_with("-grid.png")));
+    let sheet = newest().unwrap();
+    assert!(png_meta::read(&sheet).is_some_and(|r| r.prompt == "from the file") && app.grids.borrow().is_empty());
+    wait_for("it is shown", || app.shown_path() == Some(sheet.clone()));
+    // Stopping drops a comparison that is only half made.
+    app.make_grid(&kinds[0].1[..2], &[]);
+    b.stop.emit_clicked();
+    assert!(app.grids.borrow().is_empty());
+    wait_for("everything stops again", || app.running.get().is_none());
+    std::fs::write(&python, "").unwrap();
+    std::fs::set_permissions(&python, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+
+    // Images are found by their settings, and favourites are kept.
+    let shown = || app.strip.selection.n_items();
+    assert_eq!(shown(), images + 1);
+    app.strip.search.set_text("GRID from");
+    wait_for("the sheet alone", || shown() == 1);
+    app.strip.search.set_text("no such words");
+    wait_for("nothing", || shown() == 0);
+    assert_eq!(app.shown_path(), Some(sheet.clone()), "a search does not close the open image");
+    app.strip.search.set_text("");
+    wait_for("all of them", || shown() == images + 1);
+    app.star.set_active(true);
+    assert_eq!((Settings::load().favourites, app.strip.selected()), (vec![sheet.clone()], Some(sheet.clone())));
+    app.strip.only_starred.set_active(true);
+    assert_eq!(shown(), 1);
+    app.star.set_active(false);
+    assert!(shown() == 0 && Settings::load().favourites.is_empty());
+    app.strip.only_starred.set_active(false);
+    std::fs::remove_file(&sheet).unwrap();
+    app.strip.remove(&sheet);
+    app.show(made);
+    wait_for("the earlier image", || app.shown_path().as_deref() == Some(made));
+}
+
+/// Painting over what an edit must leave alone.
+fn painting(app: &Rc<App>, home: &Path) {
+    let b = &app.bench;
+    let small = home.join("small.png");
+    let page = || app.booth.visible_child_name().unwrap().to_string();
+    let drafts = app.drafts.borrow().clone();
+    app.open_mode(Mode::KleinEdit);
+    app.set_draft(|r| *r = Recipe::new(Mode::KleinEdit));
+    assert!(b.protect.is_visible() && !b.protect.is_sensitive(), "there is nothing to paint on");
+    app.take(Some(Dropped::Files(vec![small.clone()])), Use::Auto);
+    wait_for("the picture", || app.draft().source(0).is_some());
+    b.protect.set_active(true);
+    settle(200);
+    assert_eq!(page(), "paint");
+    let (w, h) = (app.paint.area.width() as f64, app.paint.area.height() as f64);
+    assert!((w / h - 800.0 / 592.0).abs() < 0.02, "the picture's own shape, not {w}×{h}");
+    let need = app.paint.root.measure(gtk::Orientation::Horizontal, -1).0;
+    assert!(need <= 640, "the painting tools need {need} px");
+    app.paint.begin(w * 0.25, h * 0.5);
+    app.paint.go_to(w * 0.25 + 0.2, h * 0.5);
+    app.paint.go_to(w * 0.5, h * 0.5);
+    assert!(!app.draft().protects(), "not before the stroke is done");
+    app.paint.finish();
+    let r = app.draft();
+    assert!(r.protects() && b.protect.label().unwrap().ends_with("in use"));
+    let points = &r.edit.protect[0].points;
+    assert!(points.len() == 2 && (points[0].0 - 2500).abs() < 20 && (points[1].0 - 5000).abs() < 20, "{points:?}");
+    app.paint.erase.set_active(true);
+    app.paint.begin(w * 0.4, h * 0.5);
+    app.paint.finish();
+    assert!(app.draft().edit.protect[1].erase);
+    // What is tinted is what stays, whichever way round.
+    let tint = |x: f64| {
+        let mut s = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 200, 100).unwrap();
+        app.paint.draw(&gtk::cairo::Context::new(&s).unwrap(), (200.0, 100.0)).unwrap();
+        let stride = s.stride() as usize;
+        s.data().unwrap()[50 * stride + (x * 200.0) as usize * 4 + 3] > 0
+    };
+    assert_eq!([0.3, 0.4, 0.8].map(tint), [true, false, false]);
+    app.paint.rest.set_active(true);
+    assert_eq!([0.3, 0.4, 0.8].map(tint), [false, true, true]);
+    assert!(app.draft().edit.protect_rest);
+    app.paint.undo.emit_clicked();
+    assert_eq!(app.draft().edit.protect.len(), 1);
+    // It goes with the picture it was painted on, and needs a result of that shape.
+    b.match_source.set_active(false);
+    assert!(!b.protect.is_sensitive() && page() != "paint" && !app.draft().protects());
+    b.match_source.set_active(true);
+    assert!(app.draft().protects());
+    b.pictures[0].clear.emit_clicked();
+    assert!(app.draft().edit.protect.is_empty() && !b.protect.is_sensitive());
+
+    // Qwen has two canvases for one picture, and shows one at a time.
+    app.open_mode(Mode::QwenEdit);
+    app.set_draft(|r| *r = Recipe::new(Mode::QwenEdit));
+    app.take(Some(Dropped::Files(vec![small])), Use::Auto);
+    wait_for("the picture", || app.draft().source(0).is_some());
+    b.protect.set_active(true);
+    b.draw_boxes.set_active(true);
+    assert!(page() == "boxes" && !b.protect.is_active());
+    b.protect.set_active(true);
+    assert!(page() == "paint" && !b.draw_boxes.is_active());
+    b.transparent.set_active(true);
+    assert!(!b.protect.is_active() && !b.protect.is_sensitive(), "a transparent result has nothing behind it");
+    app.open_mode(Mode::Klein);
+    assert!(!b.protect.is_visible());
+    app.drafts.replace(drafts);
+    app.open_mode(Mode::Krea);
+}
+
 /// The history switch, the images folder, and what each reset clears and keeps.
 fn history_and_resets(app: &Rc<App>, home: &Path) {
     let out = home.join("cleared");
@@ -600,6 +765,7 @@ fn the_whole_window() {
     wait_for("the library is read", || matches!(app.next(), Next::Blocked(_)));
     app.bench.buffers[0].set_text("tulips in rain");
     assert_eq!((app.next(), app.draft().prompt.as_str()), (Next::Generate, "tulips in rain"));
+    wait_for("typing is saved by itself", || Settings::load().drafts.first().is_some_and(|r| r.prompt == "tulips in rain"));
 
     // A dropped LoRA is filed, listed and usable.
     let lora = home.join("my_style.safetensors");
@@ -653,6 +819,17 @@ fn the_whole_window() {
     assert!(!loads() && app.draft().speed() == Some(0) && app.bench.steps_note.label().contains("your own model"));
     pick(&app.bench.model, "krea2_turbo_int8_convrot.safetensors");
     assert!(loads() && !bypass.is_sensitive() && !bypass.is_active());
+    pick(&app.bench.model, "mine_too/krea_tune.safetensors");
+    assert!(bypass.is_active() && !loads(), "remembered for that model");
+    assert_eq!(app.engine.settings.lock().unwrap().turbo_models, ["mine_too/krea_tune.safetensors"]);
+    // A model made for something else can be picked, and says so.
+    let klein = speeds(Mode::Klein)[0].model;
+    assert_eq!(app.bench.model_notes.borrow().get(klein).map(String::as_str), Some("Made for Klein"));
+    assert!(!app.bench.model_warning.is_visible() && !app.bench.model_notes.borrow().contains_key("mine_too/krea_tune.safetensors"));
+    pick(&app.bench.model, klein);
+    assert!(app.bench.model_warning.is_visible() && app.bench.model_warning.label().starts_with("Made for Klein"));
+    pick(&app.bench.model, "krea2_turbo_int8_convrot.safetensors");
+    assert!(!app.bench.model_warning.is_visible());
     app.set_draft(|r| r.set_speed(&speeds(Mode::Krea)[2]));
     assert!(!bypass.is_visible(), "no LoRA to leave out");
     app.bench.vae.set_selected(0);
@@ -957,6 +1134,8 @@ fn the_whole_window() {
     app.drafts.replace(drafts);
     app.open_mode(Mode::Krea);
 
+    queue_and_grids(&app, &home, &made);
+    painting(&app, &home);
     models_and_modes(&app, &home);
 
     // Small targets: an empty image slot is one line, and the drop choices are a slim row.

@@ -64,6 +64,15 @@ impl Entry {
         self.name.rsplit('/').next().unwrap_or(&self.name)
     }
 
+    /// What to know before using this with `ours`. Nothing if it was made for it.
+    pub fn made_for(&self, ours: Model) -> Option<String> {
+        match self.family {
+            Some(m) if m == ours => None,
+            Some(m) => Some(format!("Made for {}", m.title())),
+            None => Some("May not fit this model".into()),
+        }
+    }
+
     pub fn title(&self) -> &str {
         self.file_name().trim_end_matches(".safetensors")
     }
@@ -160,7 +169,7 @@ impl Library {
             _ => r.task_lora().map(|n| get(Folder::Loras, n)),
         };
         if missing.is_empty() {
-            Ok(Files { model, text_encoder, vae, speed_lora, edit_lora, magic_lora })
+            Ok(Files { model, text_encoder, vae, speed_lora, edit_lora, magic_lora, keep: None })
         } else {
             Err(missing)
         }
