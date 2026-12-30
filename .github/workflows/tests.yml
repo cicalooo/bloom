@@ -2,6 +2,8 @@ name: Tests
 
 on:
   push:
+    # Not for tags, whose commits have been tested by then.
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -14,7 +16,10 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install what bloom is built and tested with
-        run: pacman -Syu --noconfirm --needed base-devel dbus git gtk4 noto-fonts rust sway
+        run: |
+          pacman -Syu --noconfirm --needed base-devel dbus git gtk4 noto-fonts rust sway
+          # Arch lets sway raise its own priority. A container may not, and then refuses to start it at all.
+          setcap -r /usr/bin/sway
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         with:
