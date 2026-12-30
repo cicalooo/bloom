@@ -96,7 +96,9 @@ impl Library {
     }
 
     pub fn find(&self, folder: Folder, file_name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.folder == folder && (e.name == file_name || e.file_name() == file_name))
+        let by = |fits: &dyn Fn(&Entry) -> bool| self.entries.iter().find(|e| e.folder == folder && fits(e));
+        // The exact name first: a subfolder can hold another file called the same.
+        by(&|e| e.name == file_name).or_else(|| by(&|e| e.file_name() == file_name))
     }
 
     /// Every file in a folder. Nothing is held back, since a guess about what fits can be wrong; those that fit go first.
@@ -162,6 +164,23 @@ impl Library {
         } else {
             Err(missing)
         }
+    }
+}
+
+/// The library as of the last look. Reading every header takes a while, so that is done again only after a change.
+#[derive(Default)]
+pub struct Known {
+    seen: Vec<(PathBuf, u64, Option<SystemTime>)>,
+    library: Library,
+}
+
+impl Known {
+    pub fn look(&mut self, roots: &[PathBuf]) -> &Library {
+        let now = snapshot(roots);
+        if now != self.seen {
+            (self.seen, self.library) = (now, Library::scan(roots));
+        }
+        &self.library
     }
 }
 
@@ -376,13 +395,22 @@ mod tests {
         };
         put("vae/mine.safetensors", 10);
         let before = snapshot(roots);
+        let mut known = Known::default();
+        assert_eq!(known.look(roots).entries.len(), 0);
         assert_eq!((before.len(), Library::scan(roots).entries.len()), (1, 0));
         put("vae/mine.safetensors", 64);
         put("vae/flux2-vae_small.safetensors", 64);
         put("vae/qwen_image_vae.safetensors", 64);
         put("clip/qwen3.5_9b_fp8.safetensors", 64);
         assert_ne!(before, snapshot(roots));
-        let lib = Library::scan(roots);
+        put("vae/other/mine.safetensors", 64);
+        let lib = known.look(roots).clone();
+        assert_eq!(lib.entries.len(), Library::scan(roots).entries.len(), "new files are noticed");
+        for name in ["mine.safetensors", "other/mine.safetensors"] {
+            assert_eq!(lib.find(Folder::Vae, name).unwrap().name, name, "two files with one name");
+        }
+        std::fs::remove_dir_all(root.join("vae/other")).unwrap();
+        let lib = known.look(roots).clone();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(lib.choices(Folder::Vae, Model::Moss), ["flux2-vae_small.safetensors", "mine.safetensors", "qwen_image_vae.safetensors"]);
         assert_eq!(lib.choices(Folder::Vae, Model::Flux2), ["flux2-vae.safetensors", "flux2-vae_small.safetensors", "mine.safetensors", "qwen_image_vae.safetensors"]);

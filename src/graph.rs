@@ -597,6 +597,14 @@ mod tests {
             assert_eq!(g[RESULT]["inputs"]["images"], json!(["opaque", 0]));
         }
         let lora = |g: &Value| g["lora0"]["inputs"]["lora_name"].clone();
+        for (n, wanted) in [(1, EXTEND_TURBO), (2, EXTEND_FULL)] {
+            let (_, g) = qwen_with(Mode::QwenEdit, 1, |r| {
+                r.model = "mine.safetensors".into();
+                r.set_speed(&speeds(Mode::QwenEdit)[n]);
+                (r.edit.extend, r.edit.match_source, r.width, r.height) = (true, false, 1376, 768);
+            });
+            assert_eq!(lora(&g), wanted, "a model of one's own goes by its steps");
+        }
         assert_eq!(lora(&qwen_with(Mode::QwenEdit, 1, |r| r.edit.hold_still = true).1), HOLD_STILL_LORA);
         assert_eq!(lora(&qwen_with(Mode::QwenEdit, 1, |_| {}).1), Value::Null, "no helper LoRA unless asked");
         let (r, g) = qwen_with(Mode::QwenUpscale, 1, |r| (r.upscale.strength, r.upscale.old_print) = (0.75, true));

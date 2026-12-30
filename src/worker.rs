@@ -33,6 +33,11 @@ fn base() -> PathBuf {
     paths::install().join("base")
 }
 
+/// Where ComfyUI keeps the pictures bloom sends it.
+pub fn uploads() -> PathBuf {
+    base().join("input")
+}
+
 fn python() -> PathBuf {
     paths::install().join("venv/bin/python")
 }

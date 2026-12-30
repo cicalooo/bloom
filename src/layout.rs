@@ -227,13 +227,15 @@ impl Layout {
     /// Returns the layout, the whole-picture caption, and the canvas size if the JSON names one.
     pub fn from_json(text: &str, width: u32, height: u32) -> Result<(Layout, String, (u32, u32))> {
         let v: Value = serde_json::from_str(text).context("This is not valid JSON")?;
+        // Half-typed sizes come through here too, and a box needs room to stand on.
+        let usable = |n: u64| n.clamp(256, 8192) as u32;
         if v.get("compositional_deconstruction").is_some() {
             // Ideogram's format has no size of its own. Layouts bloom saved carry one alongside.
-            let side = |k: &str, open: u32| v[k].as_u64().map_or(open, |n| n as u32);
+            let side = |k: &str, open: u32| v[k].as_u64().map_or(open, usable);
             let (w, h) = (side("width", width), side("height", height));
             return Layout::from_ideogram(&v, w, h).map(|(layout, caption)| (layout, caption, (w, h)));
         }
-        let size = |k: &str| v[k].as_u64().or_else(|| v["summary"][k].as_u64()).map(|n| n as u32);
+        let size = |k: &str| v[k].as_u64().or_else(|| v["summary"][k].as_u64()).map(usable);
         let (w, h) = (size("width").unwrap_or(width), size("height").unwrap_or(height));
         let centred = match v["bbox_coord_space"].as_str() {
             Some("abs_centralized") => true,
@@ -334,6 +336,16 @@ mod tests {
                 },
             ],
             ..Layout::default()
+        }
+    }
+
+    #[test]
+    fn a_size_that_is_still_being_typed_does_no_harm() {
+        for side in [0, 1, 15, 3_000_000_000u64, u64::MAX] {
+            for list in [r#""items":[{"bbox":[0,0,50,50]}]"#, r#""compositional_deconstruction":{"elements":[{"bbox":[0,0,50,50]}]}"#] {
+                let (layout, _, (w, h)) = Layout::from_json(&format!(r#"{{"width":{side},"height":{side},{list}}}"#), 1024, 1024).unwrap();
+                assert!(layout.items.len() == 1 && (256..=8192).contains(&w) && w == h, "{side}: {w}×{h}");
+            }
         }
     }
 

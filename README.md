@@ -121,7 +121,7 @@ Images are saved in `Pictures/bloom`, in a folder for each day. Every PNG holds 
 
 ## Settings and resets
 
-The gear in the title bar sets where images are saved, the font, and extra arguments for ComfyUI. It also has two resets. Both ask first and say how many images are affected.
+The gear in the title bar sets where images are saved, the font, and extra arguments for ComfyUI, and shows which version of bloom this is. It also has two resets. Both ask first and say how many images are affected.
 
 | | Partial reset | Factory reset |
 | --- | --- | --- |
@@ -213,7 +213,7 @@ bloom is one Rust crate using GTK 4. The parts worth knowing:
 The Krea 2 adapters need two versions of the same node pack, [comfyui-krea2edit](https://github.com/lbouaraba/comfyui-krea2edit). Both are installed side by side under different node ids: v1.2.5 for Identity 1.2 (`Krea2EditModelPatchLegacy`, `Krea2EditGroundedEncodeLegacy`), and v2.0.0 for Identity 2 and General 2 (`Krea2EditModelPatch`, `Krea2EditGroundedEncode`).
 
     cargo test                 # no GPU, no network, no ComfyUI
-    scripts/ui-test            # the real window, on a headless KWin
+    scripts/ui-test            # the real window, on a headless KWin or sway
     cargo test -- --ignored --skip the_whole_window   # the real ComfyUI on the CPU, and a small download
 
 No test runs a model. `PLAN.md` is the plan bloom started from; where the two differ, the code is right.

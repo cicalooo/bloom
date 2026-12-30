@@ -661,7 +661,8 @@ impl Recipe {
             // One for each way to run the model, because each was trained on that one.
             Mode::QwenEdit if self.extends() => Some(match self.speed_lora {
                 Some(_) => EXTEND_SIX,
-                None if self.model.to_lowercase().contains("turbo") => EXTEND_TURBO,
+                // A model picked by hand can be a Turbo without saying so in its name. Its steps say it.
+                None if self.steps <= 8 || self.model.to_lowercase().contains("turbo") => EXTEND_TURBO,
                 None => EXTEND_FULL,
             }),
             Mode::QwenEdit if self.edit.hold_still => Some(HOLD_STILL_LORA),

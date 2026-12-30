@@ -700,7 +700,7 @@ impl App {
         match e {
             Event::Starting => b.status.set_label("Starting ComfyUI"),
             Event::Ready => b.status.set_label("Loading models"),
-            Event::Started { id, recipe, .. } => {
+            Event::Started { id, recipe } => {
                 self.running.set(Some(id));
                 self.steps.set(recipe.steps);
                 b.flower.set(recipe.steps, 0);
@@ -708,7 +708,6 @@ impl App {
                 self.empty_note.set_visible(false);
                 b.stop.set_visible(true);
                 b.status.set_label("Loading models");
-                self.failed.replace(Some(*recipe));
             }
             Event::Writing { id, on } if self.running.get() == Some(id) => b.status.set_label(if on { "Writing the prompt" } else { "Loading models" }),
             Event::Step { id, step } if self.running.get() == Some(id) => {
@@ -728,17 +727,16 @@ impl App {
             }
             Event::Done { path, .. } => {
                 self.made.set(self.made.get() + 1);
-                self.failed.replace(None);
                 self.strip.add(path.clone());
                 if self.follow.get() {
                     self.show(&path);
                 }
             }
-            Event::Failed { problem, .. } => self.report(problem),
-            Event::Cancelled { .. } => {
-                self.failed.replace(None);
-                self.reshow();
+            Event::Failed { recipe, problem, .. } => {
+                self.failed.replace(Some(*recipe));
+                self.report(problem);
             }
+            Event::Cancelled { .. } => self.reshow(),
             Event::Idle => {
                 let made = self.made.replace(0);
                 if self.running.replace(None).is_some() && made > 0 && !self.window.is_active() {
@@ -948,9 +946,11 @@ impl App {
         let (stayed, why) = self.engine.rt.spawn_blocking(move || {
             let left = strip::trash(&images);
             if all {
-                // Copies of dropped and pasted pictures, which only the old prompts used.
-                let copies: Vec<_> = std::fs::read_dir(crate::paths::inputs()).into_iter().flatten().flatten().map(|e| e.path()).collect();
+                // Copies of dropped and pasted pictures, which only the old prompts used, and what ComfyUI was sent of them.
+                let copies: Vec<_> = [crate::paths::inputs(), worker::uploads()].iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.path()).collect();
                 strip::trash(&copies);
+                // ComfyUI expects its folder to be there.
+                let _ = std::fs::create_dir_all(worker::uploads());
             }
             left
         }).await.unwrap_or((cleared, None));
@@ -1191,7 +1191,7 @@ impl App {
     fn fill_files(&self, r: &Recipe) {
         let lib = self.lib.borrow();
         let set = |d: &gtk::DropDown, mut names: Vec<String>, chosen: &str| {
-            let at = names.iter().position(|n| n == chosen || n.rsplit('/').next() == Some(chosen)).unwrap_or_else(|| {
+            let at = names.iter().position(|n| n == chosen).or_else(|| names.iter().position(|n| n.rsplit('/').next() == Some(chosen))).unwrap_or_else(|| {
                 // A file that is gone stays listed after the default, so the choice is still visible.
                 let at = names.len().min(1);
                 names.insert(at, chosen.to_owned());
@@ -1367,6 +1367,7 @@ impl App {
             resets.append(&b);
         }
         part.append(&resets);
+        part.append(&gtk::Label::builder().label(concat!("bloom ", env!("CARGO_PKG_VERSION"))).xalign(0.0).css_classes(["note"]).build());
         let menu = gtk::Popover::builder().child(&part).build();
         menu.connect_show(move |_| show());
         self.settings_menu.set_popover(Some(&menu));

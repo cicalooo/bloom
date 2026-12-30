@@ -214,9 +214,13 @@ fn history_and_resets(app: &Rc<App>, home: &Path) {
     let models = app.lib.borrow().entries.len();
     let copies = home.join("install/inputs");
     assert!(models > 0 && copies.read_dir().unwrap().next().is_some());
+    let sent = worker::uploads().join("bloom-0.png");
+    std::fs::create_dir_all(sent.parent().unwrap()).unwrap();
+    std::fs::write(&sent, "x").unwrap();
     reset(true);
     wait_for("the library again", || app.lib.borrow().entries.len() == models);
     assert!(!day.exists() && !copies.exists(), "empty folders go too");
+    assert!(sent.starts_with(home) && !sent.exists() && sent.parent().unwrap().exists(), "what ComfyUI was sent is cleared, its folder stays");
     let s = Settings::load();
     assert_eq!((s.comfy_args.as_str(), s.extra_models.len(), s.history, s.mode), ("", 0, true, 0));
     assert_eq!(s.outputs, Settings::default().outputs);
@@ -229,10 +233,14 @@ fn history_and_resets(app: &Rc<App>, home: &Path) {
     app.settings_menu.popup();
     settle(200);
     let mut said = vec![];
-    every(app.settings_menu.popover().unwrap().upcast_ref(), &mut |w| said.extend(w.downcast_ref::<gtk::Button>().and_then(|b| b.label()).map(String::from)));
+    every(app.settings_menu.popover().unwrap().upcast_ref(), &mut |w| {
+        said.extend(w.downcast_ref::<gtk::Button>().and_then(|b| b.label()).map(String::from));
+        said.extend(w.downcast_ref::<gtk::Label>().map(|l| l.label().into()));
+    });
     app.settings_menu.popdown();
     settle(100);
     assert!(said.contains(&s.outputs.display().to_string()) && said.contains(&"Partial reset".into()) && said.contains(&"Factory reset".into()), "{said:?}");
+    assert!(said.contains(&format!("bloom {}", env!("CARGO_PKG_VERSION"))), "{said:?}");
 }
 
 /// The model and mode rows, and what is particular to the newer models.
@@ -909,7 +917,7 @@ fn the_whole_window() {
     let recipe = Recipe { prompt: "from the file".into(), seed: 7, ..Recipe::new(Mode::Krea) };
     std::fs::create_dir_all(made.parent().unwrap()).unwrap();
     std::fs::write(&made, png_meta::embed(&std::fs::read(&raw).unwrap(), &recipe).unwrap()).unwrap();
-    app.on_event(Event::Started { id: 1, recipe: Box::new(recipe.clone()), waiting: 0 });
+    app.on_event(Event::Started { id: 1, recipe: Box::new(recipe.clone()) });
     app.on_event(Event::Step { id: 1, step: 3 });
     assert_eq!(app.bench.status.label(), "Step 3 of 8");
     app.on_event(Event::Preview { id: 1, image: std::fs::read(&raw).unwrap() });
@@ -921,10 +929,33 @@ fn the_whole_window() {
     WidgetExt::activate_action(&app.window, "win.reuse", None).unwrap();
     assert_eq!((app.mode(), app.draft().prompt.as_str(), app.bench.seed.text().as_str()), (Mode::Krea, "from the file", "7"));
     assert!(app.bench.keep_seed.is_active());
-    app.on_event(Event::Started { id: 2, recipe: Box::new(recipe), waiting: 0 });
-    app.on_event(Event::Failed { id: 2, problem: Problem { title: "The GPU ran out of memory".into(), detail: "Pick a smaller size\n\ntrace".into() } });
+    app.on_event(Event::Started { id: 2, recipe: Box::new(recipe.clone()) });
+    app.on_event(Event::Failed { id: 2, recipe: Box::new(Recipe { seed: 70, ..recipe.clone() }), problem: Problem { title: "The GPU ran out of memory".into(), detail: "Pick a smaller size\n\ntrace".into() } });
+    // The rest of the batch goes on, and Try again still means the one that failed.
+    app.on_event(Event::Started { id: 3, recipe: Box::new(recipe) });
+    app.on_event(Event::Done { id: 3, path: made.clone() });
     app.on_event(Event::Idle);
     assert!(app.trouble.root.reveals_child() && app.trouble.again.is_visible());
+    assert_eq!(app.failed.borrow().as_ref().map(|r| r.seed), Some(70));
+    app.strip.remove(&made);
+
+    // The JSON window leaves text alone that can't be read yet, and follows the boxes again once it can.
+    let drafts = app.drafts.borrow().clone();
+    app.open_mode(Mode::Moss);
+    WidgetExt::activate_action(&app.window, "win.boxes-json", None).unwrap();
+    let json = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).find(|w| w.title().as_deref() == Some("Layout JSON")).unwrap();
+    let view = boxes::find(json.upcast_ref(), &|w| w.is::<gtk::TextView>()).and_downcast::<gtk::TextView>().unwrap();
+    let says = || { let b = view.buffer(); b.text(&b.start_iter(), &b.end_iter(), false) };
+    view.buffer().set_text("{ \"width\": 1");
+    json.notify("is-active");
+    assert_eq!(says(), "{ \"width\": 1");
+    view.buffer().set_text(r#"{"width":1,"items":[{"bbox":[0,0,50,50],"caption":"tiny"}]}"#);
+    assert_eq!((app.draft().width, app.draft().layout.items[0].caption.as_str()), (256, "tiny"));
+    json.notify("is-active");
+    assert!(says().contains("abs_centralized"));
+    json.close();
+    app.drafts.replace(drafts);
+    app.open_mode(Mode::Krea);
 
     models_and_modes(&app, &home);
 

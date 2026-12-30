@@ -5,6 +5,7 @@ use crate::engine::plain;
 use crate::layout::{Label, Layout};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -259,22 +260,27 @@ impl App {
         body.append(&note);
         let window = gtk::Window::builder().title("Layout JSON").transient_for(&self.window).default_width(560).default_height(640).child(&body).build();
 
-        let show = glib::clone!(#[strong(rename_to = app)] self, #[weak] view, move || {
+        let (refreshing, unfinished) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let show = glib::clone!(#[strong(rename_to = app)] self, #[weak] view, #[strong] refreshing, move || {
             let r = app.draft();
             let json: serde_json::Value = serde_json::from_str(&r.layout_json(&r.prompt)).unwrap_or_default();
+            refreshing.set(true);
             view.buffer().set_text(&serde_json::to_string_pretty(&json).unwrap_or_default());
+            refreshing.set(false);
         });
         show();
-        view.buffer().connect_changed(glib::clone!(#[strong(rename_to = app)] self, #[weak] view, #[weak] note, move |b| {
-            // Only typing counts; the refresh below writes here too.
-            if view.has_focus() {
+        view.buffer().connect_changed(glib::clone!(#[strong(rename_to = app)] self, #[weak] note, #[strong] unfinished, move |b| {
+            // Only what a person changes counts.
+            if !refreshing.get() {
                 let text = b.text(&b.start_iter(), &b.end_iter(), false);
-                note.set_label(&app.read_layout(&text).map_or_else(|e| plain(&e), |()| good.clone()));
+                let read = app.read_layout(&text);
+                unfinished.set(read.is_err());
+                note.set_label(&read.map_or_else(|e| plain(&e), |()| good.clone()));
             }
         }));
-        // Follow the canvas whenever this window is not the one being used.
-        window.connect_is_active_notify(move |w| {
-            if w.is_active() {
+        // Follow the canvas on the way in and out of this window, but never over text that can't be read yet.
+        window.connect_is_active_notify(move |_| {
+            if !unfinished.get() {
                 show();
             }
         });

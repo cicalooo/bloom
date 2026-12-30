@@ -1,7 +1,7 @@
 //! The background half of bloom: one ComfyUI, one job at a time, events out.
 use crate::catalogue::File;
 use crate::graph;
-use crate::library::Library;
+use crate::library::Known;
 use crate::paths::{self, Settings};
 use crate::recipe::Recipe;
 use crate::worker::{self, Running};
@@ -14,6 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::Message;
@@ -22,14 +23,14 @@ use tokio_tungstenite::tungstenite::Message;
 pub enum Event {
     Starting,
     Ready,
-    Started { id: u64, recipe: Box<Recipe>, waiting: usize },
+    Started { id: u64, recipe: Box<Recipe> },
     /// The model that writes captions has started (`true`), or handed over to the one that draws.
     Writing { id: u64, on: bool },
     Step { id: u64, step: u32 },
     Preview { id: u64, image: Vec<u8> },
     Done { id: u64, path: PathBuf },
     Cancelled { id: u64 },
-    Failed { id: u64, problem: Problem },
+    Failed { id: u64, recipe: Box<Recipe>, problem: Problem },
     Idle,
     Download { file: String, state: Download },
     SetupLine(String),
@@ -69,6 +70,7 @@ pub struct Engine {
     port: AtomicU16,
     downloads: Mutex<HashMap<String, AbortHandle>>,
     slots: Arc<Semaphore>,
+    library: Arc<Mutex<Known>>,
 }
 
 impl Engine {
@@ -76,7 +78,7 @@ impl Engine {
         let (events, rx) = async_channel::unbounded();
         let engine = Arc::new(Engine {
             rt: tokio::runtime::Runtime::new().expect("tokio runtime"),
-            http: reqwest::Client::builder().user_agent("bloom").build().expect("http client"),
+            http: reqwest::Client::builder().user_agent("bloom").connect_timeout(Duration::from_secs(15)).build().expect("http client"),
             settings: Mutex::new(settings),
             events,
             queue: Mutex::default(),
@@ -86,6 +88,7 @@ impl Engine {
             port: AtomicU16::new(0),
             downloads: Mutex::default(),
             slots: Arc::new(Semaphore::new(2)),
+            library: Arc::default(),
         });
         let worker = engine.clone();
         engine.rt.spawn(async move { worker.work().await });
@@ -137,14 +140,14 @@ impl Engine {
                 continue;
             };
             let id = job.id;
-            self.tell(Event::Started { id, recipe: Box::new(job.recipe.clone()), waiting: self.waiting() });
+            self.tell(Event::Started { id, recipe: Box::new(job.recipe.clone()) });
             let end = tokio::select! {
                 end = self.run(&job, &mut running) => Some(end),
                 _ = self.cancel.notified() => None,
             };
             self.tell(match end {
                 Some(Ok(path)) => Event::Done { id, path },
-                Some(Err(e)) => Event::Failed { id, problem: explain(e, running.as_mut()) },
+                Some(Err(e)) => Event::Failed { id, recipe: Box::new(job.recipe), problem: explain(e, running.as_mut()) },
                 None => {
                     // Only bloom talks to this ComfyUI, so clearing everything is safe.
                     let _ = self.post("queue", json!({ "clear": true })).await;
@@ -159,7 +162,8 @@ impl Engine {
         let r = &job.recipe;
         let settings = self.settings.lock().unwrap().clone();
         let roots = settings.model_roots();
-        let files = tokio::task::spawn_blocking(move || Library::scan(&roots)).await?.resolve(r).map_err(|missing| {
+        let (known, wanted) = (self.library.clone(), r.clone());
+        let files = tokio::task::spawn_blocking(move || known.lock().unwrap().look(&roots).resolve(&wanted)).await?.map_err(|missing| {
             anyhow!(Problem { title: "Some models are missing".into(), detail: format!("Get these from Models: {}", missing.join(", ")) })
         })?;
 
@@ -176,7 +180,8 @@ impl Engine {
         let mut images = vec![];
         for (n, s) in r.given().enumerate() {
             let mut bytes = tokio::fs::read(&s.path).await.with_context(|| format!("{} is gone. Add the image again", s.path.display()))?;
-            let mut name = s.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            // Named by slot: two pictures can share a file name, and ComfyUI keeps every name it is given.
+            let mut name = format!("bloom-{n}.png");
             if n == 0 && r.marks() {
                 let (layout, path, size) = (r.layout.clone(), s.path.clone(), (r.width, r.height));
                 bytes = tokio::task::spawn_blocking(move || layout.marked(&path, size)).await??;
@@ -452,7 +457,7 @@ mod tests {
                         while let Ok(Ok(more @ 1..)) = tokio::time::timeout(std::time::Duration::from_millis(50), s.read(&mut head)).await {
                             all.extend_from_slice(&head[..more]);
                         }
-                        if String::from_utf8_lossy(&all).contains("\"marked-photo.png\"") {
+                        if String::from_utf8_lossy(&all).contains("\"marked-bloom-0.png\"") {
                             MARKED.fetch_add(1, Relaxed);
                         }
                     });
